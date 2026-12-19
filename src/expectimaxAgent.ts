@@ -1,6 +1,12 @@
 import { Generations, Move, toID } from "@smogon/calc";
 import { BeliefStateTracker } from "./beliefState.js";
-import { getDeepSearchEnabled, getValueNetConfig, TIME_BUDGET_MS } from "./config.js";
+import {
+  getDeepSearchEnabled,
+  getOpponentModelEnabled,
+  getValueNetConfig,
+  TIME_BUDGET_MS,
+} from "./config.js";
+import { OpponentBehaviorModel } from "./opponentModel.js";
 import {
   calcGen3Damage,
   calcSpikesDamagePercent,
@@ -44,6 +50,8 @@ const RECOVERY_MOVES = new Set([
   "Milk Drink",
   "Slack Off",
   "Synthesis",
+  "Moonlight",
+  "Morning Sun",
   "Rest",
 ]);
 
@@ -162,12 +170,17 @@ function getValidSwitches(
 
 export class MasterBattleAgent {
   private beliefTracker: BeliefStateTracker;
+  private opponentModel = new OpponentBehaviorModel();
   private history: TurnHistoryEntry[] = [];
   private tieBreakerTriggers = 0;
   private lastDepthReached = 1;
 
   constructor(priorsPath?: string) {
     this.beliefTracker = new BeliefStateTracker(priorsPath);
+  }
+
+  public getOpponentModel(): OpponentBehaviorModel {
+    return this.opponentModel;
   }
 
   public getLastDepthReached(): number {
@@ -200,6 +213,23 @@ export class MasterBattleAgent {
         obs.recentEvents,
         botSpeed
       );
+    }
+
+    if (getOpponentModelEnabled()) {
+      let oppBadMatchup = false;
+      if (obs.botSide.active && obs.playerSide.active && !obs.botSide.active.fainted && !obs.playerSide.active.fainted) {
+        for (const m of getValidMoves(obs.botSide.active)) {
+          if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+          const d = calcGen3Damage(obs.botSide.active, obs.playerSide.active, m.slot.name, {
+            weather: obs.weather,
+          });
+          if (d.maxPercent >= 45) {
+            oppBadMatchup = true;
+            break;
+          }
+        }
+      }
+      this.opponentModel.observePublicTurn(obs, oppBadMatchup);
     }
 
     // Forced switch handling
@@ -628,7 +658,7 @@ export class MasterBattleAgent {
       dmgCache: new Map<string, DamageCalcResult>(),
       transposition: new Map<string, number>(),
       startTime,
-      softCutoffMs: Math.min(55, hardCutoffMs),
+      softCutoffMs: Math.min(48, hardCutoffMs),
     };
 
     // Depth 1: score all candidates and establish move ordering
@@ -804,6 +834,9 @@ export class MasterBattleAgent {
       action.type === "SWITCH"
         ? (obs.botSide.party[action.partyIndex] ?? botActive)
         : botActive;
+    const useOppModel = getOpponentModelEnabled();
+    const setupMult = useOppModel ? this.opponentModel.getSetupOrStatusMultiplier() : 1;
+    const atkMult = useOppModel ? this.opponentModel.getAttackMultiplier() : 1;
     const rankedOppWithThreat = oppMoves
       .map((m) => {
         const dmg = this.getCachedDamage(
@@ -815,7 +848,8 @@ export class MasterBattleAgent {
           obs.botSide.reflectTurns > 0,
           obs.botSide.lightScreenTurns > 0
         ).maxPercent;
-        return { move: m, dmg, effWeight: m.weight * (10 + dmg) };
+        const catMult = getMoveData(m.name).category === "Status" ? setupMult : atkMult;
+        return { move: m, dmg, effWeight: m.weight * (10 + dmg) * catMult };
       })
       .sort((a, b) => b.dmg - a.dmg)
       .slice(0, 3);
@@ -1021,6 +1055,9 @@ export class MasterBattleAgent {
       return true;
     });
     const validSwitches = getValidSwitches(obs).slice(0, 2);
+    const useOppModel = getOpponentModelEnabled();
+    const setupMult = useOppModel ? this.opponentModel.getSetupOrStatusMultiplier() : 1;
+    const atkMult = useOppModel ? this.opponentModel.getAttackMultiplier() : 1;
     const oppMovesWithThreat = this.getOpponentMoveOptions(obs, plA)
       .map((m) => {
         const dmg = this.getCachedDamage(
@@ -1032,7 +1069,8 @@ export class MasterBattleAgent {
           obs.botSide.reflectTurns > 0,
           obs.botSide.lightScreenTurns > 0
         ).maxPercent;
-        return { move: m, dmg, effWeight: m.weight * (10 + dmg) };
+        const catMult = getMoveData(m.name).category === "Status" ? setupMult : atkMult;
+        return { move: m, dmg, effWeight: m.weight * (10 + dmg) * catMult };
       })
       .sort((a, b) => b.dmg - a.dmg)
       .slice(0, 3);
@@ -1291,43 +1329,66 @@ export class MasterBattleAgent {
             obs.weather
           );
         } else if (
-          action.moveName === "Spikes" &&
-          obs.playerSide.spikesLayers < 3 &&
-          playerAliveCount >= 3
+          RECOVERY_MOVES.has(action.moveName) &&
+          action.moveName !== "Rest" &&
+          botActive.hpPercent >= 90
         ) {
-          utilityBonus = 25;
-        } else if (oppStatusNone && !botHas2HKO) {
+          utilityBonus = -80;
+        } else if (action.moveName === "Spikes") {
+          if (obs.playerSide.spikesLayers >= 3 || playerAliveCount <= 1) {
+            utilityBonus = -80;
+          } else if (playerAliveCount >= 3) {
+            utilityBonus = 25;
+          }
+        } else if (
+          (action.moveName === "Whirlwind" || action.moveName === "Roar") &&
+          playerAliveCount <= 1
+        ) {
+          utilityBonus = -80;
+        } else if (
+          action.moveName === "Toxic" ||
+          action.moveName === "Poison Powder" ||
+          action.moveName === "Thunder Wave" ||
+          action.moveName === "Will-O-Wisp" ||
+          action.moveName === "Yawn" ||
+          action.moveName === "Sleep Powder" ||
+          action.moveName === "Spore" ||
+          action.moveName === "Hypnosis" ||
+          action.moveName === "Stun Spore"
+        ) {
           const oppTypes = playerActive.types;
           const oppAbility = playerActive.ability;
-          if (
+          const isImmuneToxic =
             (action.moveName === "Toxic" || action.moveName === "Poison Powder") &&
-            !oppTypes.includes("Steel") &&
-            !oppTypes.includes("Poison") &&
-            oppAbility !== "Immunity"
-          ) {
-            utilityBonus = 30 * botAcc;
-          } else if (
+            (oppTypes.includes("Steel") || oppTypes.includes("Poison") || oppAbility === "Immunity");
+          const isImmuneTwave =
             action.moveName === "Thunder Wave" &&
-            !oppTypes.includes("Ground") &&
-            oppAbility !== "Limber" &&
-            oppAbility !== "Volt Absorb"
-          ) {
-            utilityBonus = 30;
-          } else if (
+            (oppTypes.includes("Ground") || oppAbility === "Limber" || oppAbility === "Volt Absorb");
+          const isImmuneWisp =
             action.moveName === "Will-O-Wisp" &&
-            !oppTypes.includes("Fire") &&
-            oppAbility !== "Water Veil"
+            (oppTypes.includes("Fire") || oppAbility === "Water Veil");
+
+          if (
+            (!oppStatusNone && action.moveName !== "Yawn") ||
+            isImmuneToxic ||
+            isImmuneTwave ||
+            isImmuneWisp
           ) {
-            utilityBonus = 30 * botAcc;
-          } else if (action.moveName === "Yawn" && !lastTurnUsedYawnOnSame) {
-            utilityBonus = 38;
-          } else if (
-            action.moveName === "Sleep Powder" ||
-            action.moveName === "Spore" ||
-            action.moveName === "Hypnosis" ||
-            action.moveName === "Stun Spore"
-          ) {
-            utilityBonus = 30 * botAcc;
+            utilityBonus = -80;
+          } else if (oppStatusNone && !botHas2HKO) {
+            if (action.moveName === "Toxic" || action.moveName === "Poison Powder") {
+              utilityBonus = 30 * botAcc;
+            } else if (action.moveName === "Thunder Wave") {
+              utilityBonus = 30;
+            } else if (action.moveName === "Will-O-Wisp") {
+              utilityBonus = 30 * botAcc;
+            } else if (action.moveName === "Yawn") {
+              if (!lastTurnUsedYawnOnSame) {
+                utilityBonus = 38;
+              }
+            } else {
+              utilityBonus = 30 * botAcc;
+            }
           }
         }
       }
@@ -1369,6 +1430,18 @@ export class MasterBattleAgent {
         leafCache
       );
       expectedScore += oppMove.weight * blendedLeaf;
+    }
+
+    if (
+      getOpponentModelEnabled() &&
+      !isSelfKO &&
+      botBestNonKODmg >= 45 &&
+      playerAliveCount >= 2 &&
+      this.opponentModel.getStats().switchRateOnBadMatchup > 0.42
+    ) {
+      if (action.moveName === "Spikes" || botMoveInfo.category === "Status") {
+        expectedScore += 12;
+      }
     }
 
     return expectedScore;
@@ -1723,7 +1796,13 @@ export class MasterBattleAgent {
     const best = scored[0];
     const second = scored[1];
     if (Math.abs(best.score - second.score) <= 5) {
-      return Math.random() < 0.75 ? best.action : second.action;
+      let primaryProb = 0.75;
+      if (getOpponentModelEnabled()) {
+        const stats = this.opponentModel.getStats();
+        if (stats.switchRateOnBadMatchup > 0.45) primaryProb = 0.65;
+        else if (stats.attackPreference > 0.82) primaryProb = 0.9;
+      }
+      return Math.random() < primaryProb ? best.action : second.action;
     }
     return best.action;
   }

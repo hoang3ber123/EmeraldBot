@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Battle, type PokemonSet } from "@pkmn/sim";
+import { Generations, toID } from "@smogon/calc";
 import { MasterBattleAgent } from "../src/expectimaxAgent.js";
 import { selectOptimalLead } from "../src/leadSelector.js";
 import { filterObservation } from "../src/observationFilter.js";
@@ -30,13 +31,13 @@ interface MatchSummary {
 }
 
 function parseCli(): {
-  mode: "hybrid" | "search-v2";
+  mode: "hybrid" | "search-v2" | "s2-vs-s1";
   pairs: number;
   seed: number;
   alphas: number[];
   asymPairs: number;
 } {
-  let mode: "hybrid" | "search-v2" = "hybrid";
+  let mode: "hybrid" | "search-v2" | "s2-vs-s1" = "hybrid";
   let pairs = 100;
   let seed = 20261219;
   let alphas = [...DEFAULT_ALPHAS];
@@ -44,6 +45,7 @@ function parseCli(): {
 
   for (const arg of process.argv.slice(2)) {
     if (arg === "--mode=search-v2") mode = "search-v2";
+    if (arg === "--mode=s2-vs-s1") mode = "s2-vs-s1";
     const mp = arg.match(/^--pairs=(\d+)$/);
     if (mp) pairs = Math.max(2, Number(mp[1]));
     const ms = arg.match(/^--seed=(\d+)$/);
@@ -198,22 +200,27 @@ function sampleOuTeam(priors: MetaSetPrior[], size: number, rng: () => number): 
   });
 }
 
+const gen3Calc = Generations.get(3);
+
 function setsToInitialStates(sets: PokemonSet[]): PokemonState[] {
-  return sets.map((s, idx) => ({
-    species: s.species,
-    level: s.level,
-    hp: 100,
-    maxHp: 100,
-    hpPercent: 100,
-    status: "none",
-    types: ["Normal"],
-    boosts: { atk: 0, def: 0, spa: 0, spd: 0, spe: 0 },
-    ability: s.ability || null,
-    item: s.item || null,
-    moves: s.moves.map((m) => ({ name: m, pp: 20, maxPp: 20, disabled: false })),
-    fainted: false,
-    isActive: idx === 0,
-  }));
+  return sets.map((s, idx) => {
+    const sp = gen3Calc.species.get(toID(s.species));
+    return {
+      species: s.species,
+      level: s.level,
+      hp: 100,
+      maxHp: 100,
+      hpPercent: 100,
+      status: "none",
+      types: sp?.types ? [...sp.types] : ["Normal"],
+      boosts: { atk: 0, def: 0, spa: 0, spd: 0, spe: 0 },
+      ability: s.ability || null,
+      item: s.item || null,
+      moves: s.moves.map((m) => ({ name: m, pp: 20, maxPp: 20, disabled: false })),
+      fainted: false,
+      isActive: idx === 0,
+    };
+  });
 }
 
 function runHeadToHead(
@@ -221,16 +228,28 @@ function runHeadToHead(
   teamV1In: PokemonSet[],
   alpha: number,
   group: "emerald" | "ou" | "asym",
-  abMode: "hybrid" | "search-v2" = "hybrid"
+  abMode: "hybrid" | "search-v2" | "s2-vs-s1" = "hybrid"
 ): MatchSummary {
   const team1 = teamHybridIn.map((s) => ({ ...s, moves: [...s.moves] }));
   const team2 = teamV1In.map((s) => ({ ...s, moves: [...s.moves] }));
 
-  const lead1 = selectOptimalLead(setsToInitialStates(team1), null, "BLIND");
+  const candSmartLead = process.env.AB_CANDIDATE_SMART_LEAD !== "false";
+  const candOppModel = process.env.AB_CANDIDATE_OPP_MODEL === "true";
+
+  process.env.USE_SMART_LEAD =
+    (abMode === "search-v2" || abMode === "s2-vs-s1") && candSmartLead ? "true" : "false";
+  const lead1 = selectOptimalLead(
+    setsToInitialStates(team1),
+    setsToInitialStates(team2)[0] ?? null,
+    (abMode === "search-v2" || abMode === "s2-vs-s1") && candSmartLead ? "OPEN" : "BLIND",
+    "None",
+    (abMode === "search-v2" || abMode === "s2-vs-s1") && candSmartLead ? setsToInitialStates(team2) : null
+  );
   if (lead1 > 0 && lead1 < team1.length) {
     const [picked] = team1.splice(lead1, 1);
     team1.unshift(picked);
   }
+  process.env.USE_SMART_LEAD = "false";
   const lead2 = selectOptimalLead(setsToInitialStates(team2), null, "BLIND");
   if (lead2 > 0 && lead2 < team2.length) {
     const [picked] = team2.splice(lead2, 1);
@@ -245,6 +264,8 @@ function runHeadToHead(
   const v1Agent = new MasterBattleAgent();
   const hybridTimingsMs: number[] = [];
   const v1TimingsMs: number[] = [];
+  let lastP1Move: string | null = null;
+  let lastP2Move: string | null = null;
 
   let guard = 0;
   while (!battle.ended && battle.turn <= MAX_TURNS && guard < 400) {
@@ -253,6 +274,7 @@ function runHeadToHead(
     const p2Req = battle.p2.activeRequest;
 
     if (p1Req && !p1Req.wait) {
+      const p2ActiveName = battle.p2.active[0]?.species.name;
       const obs1 = filterObservation(
         {
           turn: battle.turn,
@@ -261,23 +283,27 @@ function runHeadToHead(
           forceSwitch: Boolean(p1Req.forceSwitch),
           botSide: simSideToState(battle.p1),
           playerSide: simSideToState(battle.p2),
-          recentEvents: [],
+          recentEvents: lastP2Move && p2ActiveName ? [`Foe's ${p2ActiveName} used ${lastP2Move}`] : [],
         },
         "OPEN"
       );
+      lastP2Move = null;
 
-      if (abMode === "search-v2") {
+      if (abMode === "search-v2" || abMode === "s2-vs-s1") {
         process.env.USE_VALUE_NET = "false";
         process.env.USE_DEEP_SEARCH = "true";
+        process.env.USE_OPPONENT_MODEL = candOppModel ? "true" : "false";
       } else {
         process.env.USE_VALUE_NET = "true";
         process.env.VALUE_NET_MODE = process.env.VALUE_NET_MODE ?? "tiebreaker";
         process.env.VALUE_NET_ALPHA = String(alpha);
         process.env.USE_DEEP_SEARCH = "false";
+        process.env.USE_OPPONENT_MODEL = "false";
       }
       const t0 = performance.now();
       const action1 = hybridAgent.decideAction(obs1, { deterministic: true });
       hybridTimingsMs.push(performance.now() - t0);
+      lastP1Move = action1.type === "MOVE" ? action1.moveName : null;
 
       if (!battle.choose("p1", actionToSimChoice(action1))) {
         battle.choose("p1", "default");
@@ -285,6 +311,7 @@ function runHeadToHead(
     }
 
     if (p2Req && !p2Req.wait) {
+      const p1ActiveName = battle.p1.active[0]?.species.name;
       const obs2 = filterObservation(
         {
           turn: battle.turn,
@@ -293,16 +320,19 @@ function runHeadToHead(
           forceSwitch: Boolean(p2Req.forceSwitch),
           botSide: simSideToState(battle.p2),
           playerSide: simSideToState(battle.p1),
-          recentEvents: [],
+          recentEvents: lastP1Move && p1ActiveName ? [`Foe's ${p1ActiveName} used ${lastP1Move}`] : [],
         },
         "OPEN"
       );
+      lastP1Move = null;
 
       process.env.USE_VALUE_NET = "false";
-      process.env.USE_DEEP_SEARCH = "false";
+      process.env.USE_DEEP_SEARCH = abMode === "s2-vs-s1" ? "true" : "false";
+      process.env.USE_OPPONENT_MODEL = "false";
       const t0 = performance.now();
       const action2 = v1Agent.decideAction(obs2, { deterministic: true });
       v1TimingsMs.push(performance.now() - t0);
+      lastP2Move = action2.type === "MOVE" ? action2.moveName : null;
 
       if (!battle.choose("p2", actionToSimChoice(action2))) {
         battle.choose("p2", "default");
@@ -389,8 +419,13 @@ function main(): void {
     }
   }
 
-  const label = abMode === "search-v2" ? "v2-search vs Expectimax v1" : "Hybrid vs Expectimax v1";
-  const runAlphas = abMode === "search-v2" ? [0] : alphas;
+  const label =
+    abMode === "s2-vs-s1"
+      ? "S2 (full) vs S1.1 (search-only)"
+      : abMode === "search-v2"
+        ? "S2 (v2-full) vs Expectimax v1"
+        : "Hybrid vs Expectimax v1";
+  const runAlphas = abMode === "search-v2" || abMode === "s2-vs-s1" ? [0] : alphas;
   console.log(`\n=== HEAD-TO-HEAD A/B TEST: ${label} (seed=${seed}, ${numPairs} mirrored pairs = ${numPairs * 2} matches) ===\n`);
 
   for (const alpha of runAlphas) {
@@ -408,7 +443,7 @@ function main(): void {
     const tbTotal = results.reduce((s, r) => s + r.tieBreakerTriggers, 0);
     const hStats = calcLatencyStats(results.flatMap((r) => r.hybridTimingsMs));
     const vStats = calcLatencyStats(results.flatMap((r) => r.v1TimingsMs));
-    const tag = abMode === "search-v2" ? "[v2-search]" : `[alpha=${alpha.toFixed(2)}]`;
+    const tag = abMode === "s2-vs-s1" ? "[S2-vs-S1]" : abMode === "search-v2" ? "[S2-vs-v1]" : `[alpha=${alpha.toFixed(2)}]`;
 
     console.log(
       `${tag} W/L/D = ${total.wins}/${total.losses}/${total.draws} | ` +
@@ -442,7 +477,7 @@ function main(): void {
         if (rV.hybridResult === "loss") v1SmallWins++;
       }
       const st = calcLatencyStats(candTimings);
-      const tag = abMode === "search-v2" ? "v2-search" : `alpha=${alpha.toFixed(2)}`;
+      const tag = abMode === "s2-vs-s1" ? "S2-vs-S1" : abMode === "search-v2" ? "S2-vs-v1" : `alpha=${alpha.toFixed(2)}`;
       console.log(
         `[Asym 3v6/4v6/5v6 ${tag}] Candidate(small)=${candSmallWins}/${asymPairs} (${((candSmallWins / asymPairs) * 100).toFixed(1)}%) vs v1(small)=${v1SmallWins}/${asymPairs} (${((v1SmallWins / asymPairs) * 100).toFixed(1)}%) | avg=${st.avg}ms p99=${st.p99}ms max=${st.max}ms`
       );

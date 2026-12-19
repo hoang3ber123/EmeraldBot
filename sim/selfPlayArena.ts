@@ -175,8 +175,9 @@ function runSingleMatch(
   tempBattle.setPlayer("p1", { name: "MasterBot", team: team1 });
   tempBattle.setPlayer("p2", { name: "BaselineBot", team: team2 });
   const p1Party = simSideToState(tempBattle.p1).party;
-  const p2Lead = mode === "OPEN" ? (simSideToState(tempBattle.p2).party[0] ?? null) : null;
-  const leadIdx = selectOptimalLead(p1Party, p2Lead, mode, "None");
+  const p2Party = mode === "OPEN" ? simSideToState(tempBattle.p2).party : null;
+  const p2Lead = mode === "OPEN" ? (p2Party?.[0] ?? null) : null;
+  const leadIdx = selectOptimalLead(p1Party, p2Lead, mode, "None", p2Party);
   if (leadIdx > 0 && leadIdx < team1.length) {
     const [chosenLead] = team1.splice(leadIdx, 1);
     team1.unshift(chosenLead);

@@ -1,4 +1,5 @@
 import { Generations, Move } from "@smogon/calc";
+import { getSmartLeadEnabled } from "./config.js";
 import { calcGen3Damage, getEffectiveSpeed } from "./gen3Evaluator.js";
 import type { BotMode, PokemonState, WeatherType } from "./types.js";
 
@@ -23,6 +24,19 @@ const GEN3_TYPE_CHART: Record<string, Record<string, number>> = {
   Dark: { Fighting: 0.5, Psychic: 2, Ghost: 2, Dark: 0.5, Steel: 0.5 },
   Steel: { Fire: 0.5, Water: 0.5, Electric: 0.5, Ice: 2, Rock: 2, Steel: 0.5 },
 };
+
+function safeCalcGen3Damage(
+  attacker: PokemonState,
+  defender: PokemonState,
+  moveName: string,
+  weather: WeatherType
+) {
+  try {
+    return calcGen3Damage(attacker, defender, moveName, { weather });
+  } catch {
+    return { minRoll: 0, maxRoll: 0, minPercent: 0, maxPercent: 0, isPhysical: false, isKO: false, guaranteedKO: false };
+  }
+}
 
 function getTypeEffectiveness(moveType: string, defenderTypes: string[]): number {
   let mult = 1;
@@ -87,7 +101,12 @@ function scoreOpenLead(
   for (const move of candidate.moves ?? []) {
     if (move.pp <= 0 || move.disabled) continue;
     if (move.name === "Explosion" || move.name === "Self-Destruct") continue;
-    const dmg = calcGen3Damage(candidate, playerLead, move.name, { weather });
+    try {
+      if (new Move(gen3, move.name).category === "Status") continue;
+    } catch {
+      continue;
+    }
+    const dmg = safeCalcGen3Damage(candidate, playerLead, move.name, weather);
     if (dmg.maxPercent > bestMaxPercent) bestMaxPercent = dmg.maxPercent;
     if (dmg.minPercent > bestMinPercent) bestMinPercent = dmg.minPercent;
   }
@@ -101,7 +120,12 @@ function scoreOpenLead(
   for (const pMove of playerLead.moves ?? []) {
     if (pMove.pp <= 0 || pMove.disabled) continue;
     if (pMove.name === "Explosion" || pMove.name === "Self-Destruct") continue;
-    const pDmg = calcGen3Damage(playerLead, candidate, pMove.name, { weather });
+    try {
+      if (new Move(gen3, pMove.name).category === "Status") continue;
+    } catch {
+      continue;
+    }
+    const pDmg = safeCalcGen3Damage(playerLead, candidate, pMove.name, weather);
     if (pDmg.maxPercent > oppMaxDmgOnCandidate) oppMaxDmgOnCandidate = pDmg.maxPercent;
   }
 
@@ -163,27 +187,195 @@ function scoreBlindLead(candidate: PokemonState): number {
   return score;
 }
 
+const SETUP_MOVES = new Set([
+  "Dragon Dance",
+  "Swords Dance",
+  "Calm Mind",
+  "Bulk Up",
+  "Curse",
+  "Agility",
+  "Belly Drum",
+]);
+
+const RECOVERY_MOVES = new Set([
+  "Recover",
+  "Softboiled",
+  "Soft-Boiled",
+  "Milk Drink",
+  "Slack Off",
+  "Synthesis",
+  "Moonlight",
+  "Morning Sun",
+  "Rest",
+]);
+
+const LEAD_STATUS_THREATS = new Set([
+  "Thunder Wave",
+  "Will-O-Wisp",
+  "Toxic",
+  "Sleep Powder",
+  "Spore",
+  "Hypnosis",
+  "Yawn",
+  "Stun Spore",
+]);
+
+function computeAceValue(mon: PokemonState): number {
+  let val = mon.level * 2.5;
+  if (mon.maxHp && mon.maxHp > 0) {
+    val += mon.maxHp / 25;
+  }
+  const moveNames = (mon.moves ?? []).filter((m) => m.pp > 0 && !m.disabled).map((m) => m.name);
+  if (moveNames.some((m) => SETUP_MOVES.has(m))) val += 18;
+  if (moveNames.some((m) => RECOVERY_MOVES.has(m))) val += 10;
+  if (getEffectiveSpeed(mon) >= 90) val += 8;
+  if (mon.ability === "Truant") val -= 20;
+  if (mon.item === "Leftovers" || mon.item === "Sitrus Berry") val += 6;
+  return val;
+}
+
+function getAceIndex(party: PokemonState[]): number {
+  const alive = party
+    .map((m, idx) => ({ m, idx, val: computeAceValue(m) }))
+    .filter((x) => !x.m.fainted && x.m.hpPercent > 0);
+  if (alive.length < 2) return -1;
+
+  const avg = alive.reduce((s, x) => s + x.val, 0) / alive.length;
+  alive.sort((a, b) => b.val - a.val);
+  const top = alive[0];
+  if (top.val - avg >= 5 || top.m.level > alive[1].m.level) {
+    return top.idx;
+  }
+  return -1;
+}
+
+function scoreWholeTeamCoverage(
+  candidate: PokemonState,
+  playerParty: PokemonState[],
+  weather: WeatherType
+): number {
+  const backline = playerParty.filter((m) => !m.fainted && m.hpPercent > 0 && !m.isActive);
+  if (backline.length === 0) return 0;
+
+  let hitCount = 0;
+  for (const foe of backline) {
+    let bestDmg = 0;
+    for (const m of candidate.moves ?? []) {
+      if (m.pp <= 0 || m.disabled) continue;
+      if (m.name === "Explosion" || m.name === "Self-Destruct") continue;
+      try {
+        if (new Move(gen3, m.name).category === "Status") continue;
+      } catch {
+        continue;
+      }
+      const d = safeCalcGen3Damage(candidate, foe, m.name, weather);
+      if (d.maxPercent > bestDmg) bestDmg = d.maxPercent;
+    }
+    if (bestDmg >= 50) hitCount++;
+  }
+  return Math.min(20, hitCount * 5);
+}
+
 export function selectOptimalLead(
   botParty: PokemonState[],
   playerLead: PokemonState | null,
   mode: BotMode,
-  weather: WeatherType = "None"
+  weather: WeatherType = "None",
+  playerParty: PokemonState[] | null = null
 ): number {
-  let bestIndex = 0;
-  let bestScore = -Infinity;
+  const smartLead = getSmartLeadEnabled();
+  const aceIdx = smartLead ? getAceIndex(botParty) : -1;
+  const aliveCount = botParty.filter((m) => !m.fainted && m.hpPercent > 0).length;
+
+  const rawScores: { idx: number; score: number; oppThreat: number; canCleanWin: boolean }[] = [];
 
   for (let i = 0; i < botParty.length; i++) {
     const candidate = botParty[i];
     if (!candidate || candidate.fainted) continue;
 
-    const score =
-      mode === "OPEN" && playerLead
-        ? scoreOpenLead(candidate, playerLead, weather)
-        : scoreBlindLead(candidate);
+    if (mode === "OPEN" && playerLead) {
+      let score = scoreOpenLead(candidate, playerLead, weather);
+      let oppMax = 0;
+      let myMin = 0;
+      for (const pm of playerLead.moves ?? []) {
+        if (pm.pp <= 0 || pm.disabled) continue;
+        try {
+          if (new Move(gen3, pm.name).category === "Status") continue;
+        } catch {
+          continue;
+        }
+        const d = safeCalcGen3Damage(playerLead, candidate, pm.name, weather);
+        if (d.maxPercent > oppMax) oppMax = d.maxPercent;
+      }
+      for (const cm of candidate.moves ?? []) {
+        if (cm.pp <= 0 || cm.disabled) continue;
+        if (cm.name === "Explosion" || cm.name === "Self-Destruct") continue;
+        try {
+          if (new Move(gen3, cm.name).category === "Status") continue;
+        } catch {
+          continue;
+        }
+        const d = safeCalcGen3Damage(candidate, playerLead, cm.name, weather);
+        if (d.minPercent > myMin) myMin = d.minPercent;
+      }
+      const faster = getEffectiveSpeed(candidate) > getEffectiveSpeed(playerLead);
+      const canCleanWin = myMin >= 100 && faster;
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestIndex = i;
+      if (smartLead && playerParty && playerParty.length > 1) {
+        score += scoreWholeTeamCoverage(candidate, playerParty, weather);
+        const hasSpikes = (candidate.moves ?? []).some((m) => m.pp > 0 && !m.disabled && m.name === "Spikes");
+        if (hasSpikes && playerParty.length >= 3 && oppMax < 45) {
+          score += 10;
+        }
+      }
+
+      rawScores.push({ idx: i, score, oppThreat: oppMax, canCleanWin });
+    } else {
+      rawScores.push({
+        idx: i,
+        score: scoreBlindLead(candidate),
+        oppThreat: 0,
+        canCleanWin: false,
+      });
+    }
+  }
+
+  if (rawScores.length === 0) return 0;
+
+  if (smartLead && aceIdx !== -1) {
+    const hasSupportTeammate = rawScores.some(
+      (x) => x.idx !== aceIdx && (mode === "BLIND" || !playerLead || x.oppThreat < 55)
+    );
+    if (hasSupportTeammate) {
+      const aceEntry = rawScores.find((x) => x.idx === aceIdx);
+      if (aceEntry) {
+        if (mode === "OPEN" && playerLead) {
+          const foeHasStatus = (playerLead.moves ?? []).some((m) => LEAD_STATUS_THREATS.has(m.name));
+          if (!aceEntry.canCleanWin && (aceEntry.oppThreat >= 35 || foeHasStatus)) {
+            aceEntry.score -= aliveCount <= 4 ? 38 : 28;
+          }
+        } else {
+          const aceMon = botParty[aceIdx];
+          const moveNames = (aceMon.moves ?? []).map((m) => m.name);
+          const isDedicatedLead =
+            moveNames.includes("Spikes") ||
+            aceMon.ability === "Sand Stream" ||
+            aceMon.ability === "Drizzle" ||
+            aceMon.ability === "Drought";
+          if (!isDedicatedLead) {
+            aceEntry.score -= aliveCount <= 4 ? 30 : 22;
+          }
+        }
+      }
+    }
+  }
+
+  let bestIndex = rawScores[0].idx;
+  let bestScore = rawScores[0].score;
+  for (const entry of rawScores) {
+    if (entry.score > bestScore) {
+      bestScore = entry.score;
+      bestIndex = entry.idx;
     }
   }
 

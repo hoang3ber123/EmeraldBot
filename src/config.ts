@@ -16,6 +16,22 @@ export function getDeepSearchEnabled(): boolean {
     : USE_DEEP_SEARCH;
 }
 
+export const USE_SMART_LEAD: boolean = process.env.USE_SMART_LEAD !== "false";
+
+export function getSmartLeadEnabled(): boolean {
+  return process.env.USE_SMART_LEAD !== undefined
+    ? process.env.USE_SMART_LEAD !== "false"
+    : USE_SMART_LEAD;
+}
+
+export const USE_OPPONENT_MODEL: boolean = process.env.USE_OPPONENT_MODEL === "true";
+
+export function getOpponentModelEnabled(): boolean {
+  return process.env.USE_OPPONENT_MODEL !== undefined
+    ? process.env.USE_OPPONENT_MODEL === "true"
+    : USE_OPPONENT_MODEL;
+}
+
 export const VALUE_NET_MODE: ValueNetMode =
   process.env.VALUE_NET_MODE === "blend" ? "blend" : "tiebreaker";
 
