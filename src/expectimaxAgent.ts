@@ -1,12 +1,13 @@
 import { Generations, Move, toID } from "@smogon/calc";
 import { BeliefStateTracker } from "./beliefState.js";
-import { getValueNetConfig, TIME_BUDGET_MS } from "./config.js";
+import { getDeepSearchEnabled, getValueNetConfig, TIME_BUDGET_MS } from "./config.js";
 import {
   calcGen3Damage,
   calcSpikesDamagePercent,
   evaluateBoardState,
   getEffectiveSpeed,
   isGen3PhysicalType,
+  type DamageCalcResult,
 } from "./gen3Evaluator.js";
 import { filterObservation } from "./observationFilter.js";
 import type {
@@ -85,6 +86,13 @@ interface OpponentMoveOption {
   weight: number;
 }
 
+interface SearchContext {
+  dmgCache: Map<string, DamageCalcResult>;
+  transposition: Map<string, number>;
+  startTime: number;
+  softCutoffMs: number;
+}
+
 const MOVE_ACCURACY: Record<string, number> = {
   "Hydro Pump": 80,
   Thunder: 70,
@@ -156,9 +164,14 @@ export class MasterBattleAgent {
   private beliefTracker: BeliefStateTracker;
   private history: TurnHistoryEntry[] = [];
   private tieBreakerTriggers = 0;
+  private lastDepthReached = 1;
 
   constructor(priorsPath?: string) {
     this.beliefTracker = new BeliefStateTracker(priorsPath);
+  }
+
+  public getLastDepthReached(): number {
+    return this.lastDepthReached;
   }
 
   public getBeliefTracker(): BeliefStateTracker {
@@ -574,19 +587,94 @@ export class MasterBattleAgent {
 
     const leafCache = new Map<string, number>();
 
-    // Iterative Deepening: depth 1 -> 2 -> 3
-    for (let depth = 1; depth <= 3; depth++) {
-      if (performance.now() - startTime >= hardCutoffMs) {
+    if (!getDeepSearchEnabled()) {
+      // v1-stable Iterative Deepening
+      for (let depth = 1; depth <= 3; depth++) {
+        if (performance.now() - startTime >= hardCutoffMs) {
+          break;
+        }
+
+        const nextScored: ScoredAction[] = [];
+        for (const item of scored) {
+          if (performance.now() - startTime >= hardCutoffMs) {
+            return scored.sort((a, b) => b.score - a.score);
+          }
+
+          const score = this.evaluateAction(
+            obs,
+            botActive,
+            playerActive,
+            item.action,
+            oppMoves,
+            depth,
+            botBestNonKODmg,
+            benchEntry,
+            leafCache
+          );
+          nextScored.push({ action: item.action, score });
+        }
+
+        scored = nextScored.sort((a, b) => b.score - a.score);
+        if (depth === 1 && scored.length > 4) {
+          scored = scored.slice(0, 4);
+        }
+      }
+
+      return scored.sort((a, b) => b.score - a.score);
+    }
+
+    // v2 Deepening Search: Depth 1 -> 2 -> 3 -> 4 + Quiescence + Transposition + Move Ordering
+    const ctx: SearchContext = {
+      dmgCache: new Map<string, DamageCalcResult>(),
+      transposition: new Map<string, number>(),
+      startTime,
+      softCutoffMs: Math.min(55, hardCutoffMs),
+    };
+
+    // Depth 1: score all candidates and establish move ordering
+    const depth1Scored: ScoredAction[] = [];
+    for (const item of scored) {
+      const s = this.evaluateAction(
+        obs,
+        botActive,
+        playerActive,
+        item.action,
+        oppMoves,
+        1,
+        botBestNonKODmg,
+        benchEntry,
+        leafCache
+      );
+      depth1Scored.push({ action: item.action, score: s });
+      if (performance.now() - startTime >= ctx.softCutoffMs) {
+        break;
+      }
+    }
+
+    if (depth1Scored.length === 0) {
+      return scored;
+    }
+
+    this.lastDepthReached = 1;
+    let bestCompleted = depth1Scored.sort((a, b) => b.score - a.score);
+
+    // Deeper plies (depth 2 -> 3 -> 4) with progressive pruning & anytime bestCompleted fallback
+    for (let depth = 2; depth <= 4; depth++) {
+      if (performance.now() - startTime >= ctx.softCutoffMs) {
         break;
       }
 
+      const topK = depth === 2 ? Math.min(5, bestCompleted.length) : Math.min(3, bestCompleted.length);
+      const candidates = bestCompleted.slice(0, topK);
       const nextScored: ScoredAction[] = [];
-      for (const item of scored) {
-        if (performance.now() - startTime >= hardCutoffMs) {
-          return scored.sort((a, b) => b.score - a.score);
-        }
+      let aborted = false;
 
-        const score = this.evaluateAction(
+      for (const item of candidates) {
+        if (performance.now() - startTime >= ctx.softCutoffMs) {
+          aborted = true;
+          break;
+        }
+        const deepScore = this.evaluateActionDeep(
           obs,
           botActive,
           playerActive,
@@ -595,19 +683,402 @@ export class MasterBattleAgent {
           depth,
           botBestNonKODmg,
           benchEntry,
-          leafCache
+          ctx
         );
-        nextScored.push({ action: item.action, score });
+        nextScored.push({ action: item.action, score: deepScore });
       }
 
-      scored = nextScored.sort((a, b) => b.score - a.score);
-      // Prune weak branches at deeper plies
-      if (depth === 1 && scored.length > 4) {
-        scored = scored.slice(0, 4);
+      if (!aborted && nextScored.length === candidates.length) {
+        const tail = bestCompleted.slice(topK);
+        bestCompleted = [...nextScored.sort((a, b) => b.score - a.score), ...tail];
+        this.lastDepthReached = depth;
+      } else {
+        break;
       }
     }
 
-    return scored.sort((a, b) => b.score - a.score);
+    return bestCompleted;
+  }
+
+  private getCachedDamage(
+    ctx: SearchContext,
+    attacker: PokemonState,
+    defender: PokemonState,
+    moveName: string,
+    weather: WeatherType,
+    isReflect: boolean,
+    isLightScreen: boolean
+  ): DamageCalcResult {
+    const key = `${attacker.species}:${attacker.level}:${attacker.status}:${attacker.boosts.atk},${attacker.boosts.spa},${attacker.boosts.spe}|${defender.species}:${defender.level}:${defender.hpPercent}:${defender.status}:${defender.boosts.def},${defender.boosts.spd}|${moveName}|${weather}|${isReflect ? 1 : 0}${isLightScreen ? 1 : 0}`;
+    const hit = ctx.dmgCache.get(key);
+    if (hit) return hit;
+    const res = calcGen3Damage(attacker, defender, moveName, {
+      weather,
+      isReflect,
+      isLightScreen,
+    });
+    ctx.dmgCache.set(key, res);
+    return res;
+  }
+
+  private applyEndOfTurnEffects(
+    mon: PokemonState,
+    weather: WeatherType
+  ): { hpPercent: number; sitrusConsumed: boolean } {
+    if (mon.fainted || mon.hpPercent <= 0) return { hpPercent: 0, sitrusConsumed: false };
+    let hp = mon.hpPercent;
+    let sitrusConsumed = false;
+
+    if (mon.item === "Sitrus Berry" && hp <= 50) {
+      const healPct = mon.maxHp && mon.maxHp > 0 ? Math.max(1, Math.round((30 / mon.maxHp) * 100)) : 25;
+      hp = Math.min(100, hp + healPct);
+      sitrusConsumed = true;
+    }
+    if (mon.item === "Leftovers" && hp < 100) {
+      hp = Math.min(100, hp + 6);
+    }
+    if (mon.status === "brn" || mon.status === "psn" || mon.status === "tox") {
+      hp = Math.max(0, hp - 12);
+    }
+    if (
+      weather === "Sand" &&
+      !mon.types.includes("Rock") &&
+      !mon.types.includes("Ground") &&
+      !mon.types.includes("Steel")
+    ) {
+      hp = Math.max(0, hp - 6);
+    } else if (weather === "Hail" && !mon.types.includes("Ice")) {
+      hp = Math.max(0, hp - 6);
+    }
+    return { hpPercent: hp, sitrusConsumed };
+  }
+
+  private pickReplacementMon(
+    party: PokemonState[],
+    spikesLayers: number
+  ): { index: number; hpAfterSpikes: number } | null {
+    let bestIdx = -1;
+    let bestHp = -1;
+    for (let i = 0; i < party.length; i++) {
+      const m = party[i];
+      if (!m || m.fainted || m.hpPercent <= 0 || m.isActive) continue;
+      const spikesDmg = calcSpikesDamagePercent(m, spikesLayers);
+      const hpAfter = m.hpPercent - spikesDmg;
+      if (hpAfter > bestHp) {
+        bestHp = hpAfter;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1 || bestHp <= 0) return null;
+    return { index: bestIdx, hpAfterSpikes: bestHp };
+  }
+
+  private evaluateActionDeep(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    action: BotAction,
+    oppMoves: OpponentMoveOption[],
+    depth: number,
+    botBestNonKODmg: number,
+    benchEntry: { bestBench: PokemonState | null; oppBestOnBench: number; benchWins1v1: boolean },
+    ctx: SearchContext
+  ): number {
+    const baseScore = this.evaluateAction(
+      obs,
+      botActive,
+      playerActive,
+      action,
+      oppMoves,
+      1,
+      botBestNonKODmg,
+      benchEntry
+    );
+
+    if (depth <= 1 || performance.now() - ctx.startTime >= ctx.softCutoffMs) {
+      return baseScore;
+    }
+
+    // Rank opponent replies against the defender actually facing them (targetMon for SWITCH, botActive for MOVE)
+    const oppTarget =
+      action.type === "SWITCH"
+        ? (obs.botSide.party[action.partyIndex] ?? botActive)
+        : botActive;
+    const rankedOppWithThreat = oppMoves
+      .map((m) => {
+        const dmg = this.getCachedDamage(
+          ctx,
+          playerActive,
+          oppTarget,
+          m.name,
+          obs.weather,
+          obs.botSide.reflectTurns > 0,
+          obs.botSide.lightScreenTurns > 0
+        ).maxPercent;
+        return { move: m, dmg, effWeight: m.weight * (10 + dmg) };
+      })
+      .sort((a, b) => b.dmg - a.dmg)
+      .slice(0, 3);
+    const weightSum = rankedOppWithThreat.reduce((s, o) => s + o.effWeight, 0) || 1;
+
+    let futureDeltaExpected = 0;
+    const gamma = 0.35;
+
+    for (const item of rankedOppWithThreat) {
+      if (performance.now() - ctx.startTime >= ctx.softCutoffMs) {
+        return baseScore;
+      }
+
+      const nextObs = this.simulateTurnTransition(obs, botActive, playerActive, action, item.move.name, ctx);
+      if (!nextObs) continue;
+
+      const turn1Board = evaluateBoardState(nextObs) * 0.25;
+      const futureBoard = this.expandSearchState(nextObs, depth - 1, ctx);
+      futureDeltaExpected += (item.effWeight / weightSum) * (futureBoard - turn1Board);
+    }
+
+    return baseScore + gamma * futureDeltaExpected;
+  }
+
+  private simulateTurnTransition(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    botAction: BotAction,
+    oppMoveName: string,
+    ctx: SearchContext
+  ): BattleObservation | null {
+    let curBot = botActive;
+    let botHp = botActive.hpPercent;
+    let plHp = playerActive.hpPercent;
+    let switchIdx: number | null = null;
+
+    if (botAction.type === "SWITCH") {
+      switchIdx = botAction.partyIndex;
+      const target = obs.botSide.party[switchIdx];
+      if (!target || target.fainted || target.hpPercent <= 0) return null;
+      const spikesDmg = calcSpikesDamagePercent(target, obs.botSide.spikesLayers);
+      curBot = target;
+      const oppDmg = this.getCachedDamage(
+        ctx,
+        playerActive,
+        target,
+        oppMoveName,
+        obs.weather,
+        obs.botSide.reflectTurns > 0,
+        obs.botSide.lightScreenTurns > 0
+      );
+      botHp = Math.max(0, target.hpPercent - spikesDmg - (oppDmg.minPercent + oppDmg.maxPercent) / 2);
+    } else {
+      const botDmg = this.getCachedDamage(
+        ctx,
+        botActive,
+        playerActive,
+        botAction.moveName,
+        obs.weather,
+        obs.playerSide.reflectTurns > 0,
+        obs.playerSide.lightScreenTurns > 0
+      );
+      const botAvg = (botDmg.minPercent + botDmg.maxPercent) / 2;
+      const oppDmg = this.getCachedDamage(
+        ctx,
+        playerActive,
+        botActive,
+        oppMoveName,
+        obs.weather,
+        obs.botSide.reflectTurns > 0,
+        obs.botSide.lightScreenTurns > 0
+      );
+      const oppAvg = (oppDmg.minPercent + oppDmg.maxPercent) / 2;
+      const botSpd = getEffectiveSpeedWithWeather(botActive, obs.weather);
+      const plSpd = getEffectiveSpeedWithWeather(playerActive, obs.weather);
+      const botPri = PRIORITY_MOVES[botAction.moveName] ?? 0;
+      const oppPri = PRIORITY_MOVES[oppMoveName] ?? 0;
+      const botFirst = botPri !== oppPri ? botPri > oppPri : botSpd >= plSpd;
+      const isSelfKO = botAction.moveName === "Explosion" || botAction.moveName === "Self-Destruct";
+
+      if (botFirst) {
+        plHp = Math.max(0, playerActive.hpPercent - botAvg);
+        botHp = isSelfKO ? 0 : plHp <= 0 ? botActive.hpPercent : Math.max(0, botActive.hpPercent - oppAvg);
+      } else {
+        botHp = Math.max(0, botActive.hpPercent - oppAvg);
+        if (botHp > 0) {
+          plHp = Math.max(0, playerActive.hpPercent - botAvg);
+          if (isSelfKO) botHp = 0;
+        }
+      }
+    }
+
+    const baseNext = this.buildLeafObservation(obs, botAction, botHp, plHp, switchIdx);
+    // Apply End-of-Turn passive effects (Leftovers, Sitrus Berry, Burn/Poison, Sand/Hail)
+    const botEot = baseNext.botSide.active
+      ? this.applyEndOfTurnEffects(baseNext.botSide.active, obs.weather)
+      : null;
+    const updatedBotActive =
+      baseNext.botSide.active && botEot
+        ? {
+            ...baseNext.botSide.active,
+            hpPercent: botEot.hpPercent,
+            item: botEot.sitrusConsumed ? null : baseNext.botSide.active.item,
+          }
+        : null;
+    if (updatedBotActive && updatedBotActive.hpPercent <= 0) updatedBotActive.fainted = true;
+
+    const plEot = baseNext.playerSide.active
+      ? this.applyEndOfTurnEffects(baseNext.playerSide.active, obs.weather)
+      : null;
+    const updatedPlActive =
+      baseNext.playerSide.active && plEot
+        ? {
+            ...baseNext.playerSide.active,
+            hpPercent: plEot.hpPercent,
+            item: plEot.sitrusConsumed ? null : baseNext.playerSide.active.item,
+          }
+        : null;
+    if (updatedPlActive && updatedPlActive.hpPercent <= 0) updatedPlActive.fainted = true;
+
+    let botParty = baseNext.botSide.party.map((m) =>
+      m.isActive && updatedBotActive ? updatedBotActive : m
+    );
+    let plParty = baseNext.playerSide.party.map((m) =>
+      m.isActive && updatedPlActive ? updatedPlActive : m
+    );
+
+    let nextBotActive = updatedBotActive;
+    if (!nextBotActive || nextBotActive.fainted || nextBotActive.hpPercent <= 0) {
+      const rep = this.pickReplacementMon(botParty, baseNext.botSide.spikesLayers);
+      if (rep) {
+        botParty = botParty.map((m, idx) =>
+          idx === rep.index
+            ? { ...m, hpPercent: rep.hpAfterSpikes, fainted: false, isActive: true }
+            : m.isActive
+              ? { ...m, isActive: false }
+              : m
+        );
+        nextBotActive = botParty[rep.index];
+      }
+    }
+
+    let nextPlActive = updatedPlActive;
+    if (!nextPlActive || nextPlActive.fainted || nextPlActive.hpPercent <= 0) {
+      const rep = this.pickReplacementMon(plParty, baseNext.playerSide.spikesLayers);
+      if (rep) {
+        plParty = plParty.map((m, idx) =>
+          idx === rep.index
+            ? { ...m, hpPercent: rep.hpAfterSpikes, fainted: false, isActive: true }
+            : m.isActive
+              ? { ...m, isActive: false }
+              : m
+        );
+        nextPlActive = plParty[rep.index];
+      }
+    }
+
+    return {
+      ...baseNext,
+      turn: obs.turn + 1,
+      botSide: { ...baseNext.botSide, active: nextBotActive, party: botParty },
+      playerSide: { ...baseNext.playerSide, active: nextPlActive, party: plParty },
+    };
+  }
+
+  private expandSearchState(
+    obs: BattleObservation,
+    remainingDepth: number,
+    ctx: SearchContext
+  ): number {
+    const botA = obs.botSide.active;
+    const plA = obs.playerSide.active;
+    if (!botA || !plA || botA.fainted || plA.fainted || botA.hpPercent <= 0 || plA.hpPercent <= 0) {
+      return evaluateBoardState(obs) * 0.25;
+    }
+
+    const botAlive = obs.botSide.party.filter((m) => !m.fainted && m.hpPercent > 0).length;
+    const plAlive = obs.playerSide.party.filter((m) => !m.fainted && m.hpPercent > 0).length;
+    const botSumHp = Math.round(obs.botSide.party.reduce((s, m) => s + (m.fainted ? 0 : m.hpPercent), 0));
+    const plSumHp = Math.round(obs.playerSide.party.reduce((s, m) => s + (m.fainted ? 0 : m.hpPercent), 0));
+
+    const ttKey = `${remainingDepth}|${obs.weather}|${obs.botSide.spikesLayers},${obs.playerSide.spikesLayers}|${botAlive}:${botSumHp}|${plAlive}:${plSumHp}|${botA.species}:${Math.round(botA.hpPercent)}:${botA.status}:${botA.boosts.atk},${botA.boosts.def},${botA.boosts.spa},${botA.boosts.spd},${botA.boosts.spe}|${plA.species}:${Math.round(plA.hpPercent)}:${plA.status}:${plA.boosts.atk},${plA.boosts.def},${plA.boosts.spa},${plA.boosts.spd},${plA.boosts.spe}`;
+    const ttHit = ctx.transposition.get(ttKey);
+    if (ttHit !== undefined) return ttHit;
+
+    if (remainingDepth <= 0) {
+      const leafVal = evaluateBoardState(obs) * 0.25;
+      ctx.transposition.set(ttKey, leafVal);
+      return leafVal;
+    }
+
+    if (performance.now() - ctx.startTime >= ctx.softCutoffMs) {
+      return evaluateBoardState(obs) * 0.25;
+    }
+
+    const oppHasBoosts = plA.boosts.atk > 0 || plA.boosts.spa > 0 || plA.boosts.spe > 0;
+    const isEndgameSelfKO = botAlive >= 2 && plAlive === 1;
+    const validMoves = getValidMoves(botA).filter((m) => {
+      if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") {
+        return botA.hpPercent <= 35 || oppHasBoosts || isEndgameSelfKO;
+      }
+      return true;
+    });
+    const validSwitches = getValidSwitches(obs).slice(0, 2);
+    const oppMovesWithThreat = this.getOpponentMoveOptions(obs, plA)
+      .map((m) => {
+        const dmg = this.getCachedDamage(
+          ctx,
+          plA,
+          botA,
+          m.name,
+          obs.weather,
+          obs.botSide.reflectTurns > 0,
+          obs.botSide.lightScreenTurns > 0
+        ).maxPercent;
+        return { move: m, dmg, effWeight: m.weight * (10 + dmg) };
+      })
+      .sort((a, b) => b.dmg - a.dmg)
+      .slice(0, 3);
+
+    const botActions: BotAction[] = [
+      ...validMoves.slice(0, 3).map((m) => ({
+        type: "MOVE" as const,
+        moveIndex: m.index,
+        moveName: m.slot.name,
+      })),
+      ...validSwitches.map((sw) => ({
+        type: "SWITCH" as const,
+        partyIndex: sw.index,
+        species: sw.mon.species,
+      })),
+    ];
+
+    if (botActions.length === 0) {
+      return evaluateBoardState(obs) * 0.25;
+    }
+
+    let bestActionVal = -Infinity;
+    const nextDepth = remainingDepth - 1;
+    const wSum = oppMovesWithThreat.reduce((s, o) => s + o.effWeight, 0) || 1;
+
+    for (const act of botActions) {
+      if (performance.now() - ctx.startTime >= ctx.softCutoffMs) break;
+      let expected = 0;
+      for (const om of oppMovesWithThreat) {
+        const nextObs = this.simulateTurnTransition(obs, botA, plA, act, om.move.name, ctx);
+        if (!nextObs) {
+          expected += (om.effWeight / wSum) * -150;
+          continue;
+        }
+        const v =
+          nextDepth > 0
+            ? this.expandSearchState(nextObs, nextDepth, ctx)
+            : evaluateBoardState(nextObs) * 0.25;
+        expected += (om.effWeight / wSum) * v;
+      }
+      if (expected > bestActionVal) bestActionVal = expected;
+    }
+
+    const finalVal = Number.isFinite(bestActionVal) ? bestActionVal : evaluateBoardState(obs) * 0.25;
+    ctx.transposition.set(ttKey, finalVal);
+    return finalVal;
   }
 
   private evaluateAction(
@@ -943,23 +1414,36 @@ export class MasterBattleAgent {
     if (action.type === "MOVE" && playerActive && !playerActive.fainted) {
       const debuff = STAT_DEBUFF_MOVES[action.moveName];
       if (debuff) {
-        playerActive.boosts[debuff.stat] = Math.max(
-          -6,
-          playerActive.boosts[debuff.stat] - debuff.stages
-        );
+        const ability = playerActive.ability ?? "";
+        const blockedByAll = ALL_STAT_DROP_IMMUNE_ABILITIES.has(ability);
+        const blockedByHyper = ability === "Hyper Cutter" && debuff.stat === "atk";
+        if (!blockedByAll && !blockedByHyper) {
+          playerActive.boosts[debuff.stat] = Math.max(
+            -6,
+            playerActive.boosts[debuff.stat] - debuff.stages
+          );
+        }
       } else if (
         action.moveName === "Thunder Wave" &&
-        (!playerActive.status || playerActive.status === "none")
+        (!playerActive.status || playerActive.status === "none") &&
+        !playerActive.types.includes("Ground") &&
+        playerActive.ability !== "Limber" &&
+        playerActive.ability !== "Volt Absorb"
       ) {
         playerActive.status = "par";
       } else if (
         action.moveName === "Will-O-Wisp" &&
-        (!playerActive.status || playerActive.status === "none")
+        (!playerActive.status || playerActive.status === "none") &&
+        !playerActive.types.includes("Fire") &&
+        playerActive.ability !== "Water Veil"
       ) {
         playerActive.status = "brn";
       } else if (
         action.moveName === "Toxic" &&
-        (!playerActive.status || playerActive.status === "none")
+        (!playerActive.status || playerActive.status === "none") &&
+        !playerActive.types.includes("Steel") &&
+        !playerActive.types.includes("Poison") &&
+        playerActive.ability !== "Immunity"
       ) {
         playerActive.status = "tox";
       } else if (action.moveName === "Spikes") {

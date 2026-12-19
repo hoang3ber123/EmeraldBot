@@ -6,7 +6,15 @@ export const TIME_BUDGET_MS = 70;
 
 export type ValueNetMode = "blend" | "tiebreaker";
 
-export const USE_VALUE_NET: boolean = process.env.USE_VALUE_NET !== "false";
+export const USE_VALUE_NET: boolean = process.env.USE_VALUE_NET === "true";
+
+export const USE_DEEP_SEARCH: boolean = process.env.USE_DEEP_SEARCH !== "false";
+
+export function getDeepSearchEnabled(): boolean {
+  return process.env.USE_DEEP_SEARCH !== undefined
+    ? process.env.USE_DEEP_SEARCH !== "false"
+    : USE_DEEP_SEARCH;
+}
 
 export const VALUE_NET_MODE: ValueNetMode =
   process.env.VALUE_NET_MODE === "blend" ? "blend" : "tiebreaker";
@@ -31,7 +39,7 @@ export function getValueNetConfig(): {
 } {
   const enabled =
     process.env.USE_VALUE_NET !== undefined
-      ? process.env.USE_VALUE_NET !== "false"
+      ? process.env.USE_VALUE_NET === "true"
       : USE_VALUE_NET;
   const mode: ValueNetMode =
     process.env.VALUE_NET_MODE !== undefined

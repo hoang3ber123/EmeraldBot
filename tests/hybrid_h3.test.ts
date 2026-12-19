@@ -128,7 +128,9 @@ describe("Hybrid H3: Pure TS Value Network & Hybrid Agent", () => {
     expect(inferPerCallMs).toBeLessThan(0.1);
 
     const prevEnv = process.env.USE_VALUE_NET;
+    const prevDeep = process.env.USE_DEEP_SEARCH;
     process.env.USE_VALUE_NET = "true";
+    process.env.USE_DEEP_SEARCH = "false";
     try {
       const agent = new MasterBattleAgent();
       const botParty = [
@@ -186,6 +188,8 @@ describe("Hybrid H3: Pure TS Value Network & Hybrid Agent", () => {
     } finally {
       if (prevEnv === undefined) delete process.env.USE_VALUE_NET;
       else process.env.USE_VALUE_NET = prevEnv;
+      if (prevDeep === undefined) delete process.env.USE_DEEP_SEARCH;
+      else process.env.USE_DEEP_SEARCH = prevDeep;
     }
   });
 });

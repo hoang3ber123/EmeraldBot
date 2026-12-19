@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Battle, type PokemonSet } from "@pkmn/sim";
+import { Battle, type PokemonSet, type PRNGSeed } from "@pkmn/sim";
 import { MasterBattleAgent } from "../src/expectimaxAgent.js";
 import { selectOptimalLead } from "../src/leadSelector.js";
 import { filterObservation, type RevealedOpponentInfo } from "../src/observationFilter.js";
@@ -18,7 +18,38 @@ import type {
 import { BaselineEmeraldBot } from "./baselineBot.js";
 
 const MAX_TURNS = 150;
-const MATCHES_PER_MODE = 100;
+
+function parseArenaCli(): { gamesPerBoss: number; seed: number } {
+  let gamesPerBoss = 20;
+  let seed = 20261219;
+  for (const arg of process.argv.slice(2)) {
+    const mg = arg.match(/^--games-per-boss=(\d+)$/);
+    if (mg) gamesPerBoss = Math.max(1, Number(mg[1]));
+    const ms = arg.match(/^--seed=(\d+)$/);
+    if (ms) seed = Number(ms[1]);
+  }
+  return { gamesPerBoss, seed };
+}
+
+function createRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makeBattleSeed(seedNum: number): PRNGSeed {
+  const r = createRng(seedNum);
+  return [
+    Math.floor(r() * 65536),
+    Math.floor(r() * 65536),
+    Math.floor(r() * 65536),
+    Math.floor(r() * 65536),
+  ];
+}
 
 interface MatchResult {
   mode: BotMode;
@@ -132,14 +163,15 @@ function actionToSimChoice(action: BotAction): string {
 function runSingleMatch(
   trainer: TrainerData,
   mode: BotMode,
-  captureLog: boolean
+  captureLog: boolean,
+  matchSeed: number
 ): MatchResult {
-  const battle = new Battle({ formatid: "gen3customgame" });
+  const battle = new Battle({ formatid: "gen3customgame", seed: makeBattleSeed(matchSeed) });
   const team1 = toPokemonSets(trainer);
   const team2 = toPokemonSets(trainer);
 
   // Use selectOptimalLead for MasterBot
-  const tempBattle = new Battle({ formatid: "gen3customgame" });
+  const tempBattle = new Battle({ formatid: "gen3customgame", seed: makeBattleSeed(matchSeed) });
   tempBattle.setPlayer("p1", { name: "MasterBot", team: team1 });
   tempBattle.setPlayer("p2", { name: "BaselineBot", team: team2 });
   const p1Party = simSideToState(tempBattle.p1).party;
@@ -154,7 +186,7 @@ function runSingleMatch(
   battle.setPlayer("p2", { name: "BaselineBot", team: team2 });
 
   const master = new MasterBattleAgent();
-  const baseline = new BaselineEmeraldBot();
+  const baseline = new BaselineEmeraldBot(createRng(matchSeed ^ 0x9e3779b9));
   const timingsMs: number[] = [];
   const logLines: string[] = [];
   const revealedSpecies = new Set<string>();
@@ -265,20 +297,24 @@ function runSingleMatch(
 }
 
 function main(): void {
+  const { gamesPerBoss, seed } = parseArenaCli();
   const trainersPath = path.resolve(process.cwd(), "data/emerald_trainers.json");
   const trainers = JSON.parse(fs.readFileSync(trainersPath, "utf-8")) as TrainerData[];
+  const matchesPerMode = gamesPerBoss * trainers.length;
 
   const results: MatchResult[] = [];
   let sampleOpenLog: string[] = [];
   let sampleBlindLog: string[] = [];
+  let matchCounter = 0;
 
   for (const mode of ["OPEN", "BLIND"] as const) {
-    for (let i = 0; i < MATCHES_PER_MODE; i++) {
+    for (let i = 0; i < matchesPerMode; i++) {
+      matchCounter++;
       const trainer = trainers[i % trainers.length];
       const capture =
         (mode === "OPEN" && sampleOpenLog.length === 0) ||
         (mode === "BLIND" && sampleBlindLog.length === 0);
-      const res = runSingleMatch(trainer, mode, capture);
+      const res = runSingleMatch(trainer, mode, capture, seed + matchCounter);
       results.push(res);
 
       if (mode === "OPEN" && sampleOpenLog.length === 0) {
@@ -301,18 +337,19 @@ function main(): void {
     results.reduce((s, r) => s + r.turns, 0) / Math.max(1, results.length);
   const loopCount = results.filter((r) => r.looped).length;
 
-  const allTimings = results.flatMap((r) => r.timingsMs);
+  const allTimings = results.flatMap((r) => r.timingsMs).sort((a, b) => a - b);
   const avgMs =
     allTimings.reduce((s, t) => s + t, 0) / Math.max(1, allTimings.length);
-  const maxMs = allTimings.length > 0 ? Math.max(...allTimings) : 0;
+  const maxMs = allTimings.length > 0 ? allTimings[allTimings.length - 1] : 0;
+  const p99Ms = allTimings.length > 0 ? allTimings[Math.min(allTimings.length - 1, Math.floor(allTimings.length * 0.99))] : 0;
 
-  console.log("\n================ SELF-PLAY ARENA (200 MATCHES) ================");
+  console.log(`\n================ SELF-PLAY ARENA (${results.length} MATCHES, seed=${seed}) ================`);
   console.log(`OPEN  Mode Win Rate : ${openWins}/${openRes.length} (${((openWins / openRes.length) * 100).toFixed(1)}%)`);
   console.log(`BLIND Mode Win Rate : ${blindWins}/${blindRes.length} (${((blindWins / blindRes.length) * 100).toFixed(1)}%)`);
   console.log(`TOTAL Win Rate      : ${totalWins}/${results.length} (${((totalWins / results.length) * 100).toFixed(1)}%)`);
   console.log(`Average Turns       : ${avgTurns.toFixed(2)}`);
   console.log(`Infinite Loops (>=${MAX_TURNS}): ${loopCount}`);
-  console.log(`Think Time (avg/max): ${avgMs.toFixed(2)}ms / ${maxMs.toFixed(2)}ms`);
+  console.log(`Think Time (avg/p99/max): ${avgMs.toFixed(2)}ms / ${p99Ms.toFixed(2)}ms / ${maxMs.toFixed(2)}ms`);
   console.log("---------------------------------------------------------------");
   console.log("Per-Trainer Breakdown:");
   for (const t of trainers) {

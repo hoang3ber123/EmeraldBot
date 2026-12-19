@@ -30,17 +30,20 @@ interface MatchSummary {
 }
 
 function parseCli(): {
+  mode: "hybrid" | "search-v2";
   pairs: number;
   seed: number;
   alphas: number[];
   asymPairs: number;
 } {
+  let mode: "hybrid" | "search-v2" = "hybrid";
   let pairs = 100;
   let seed = 20261219;
   let alphas = [...DEFAULT_ALPHAS];
   let asymPairs = 0;
 
   for (const arg of process.argv.slice(2)) {
+    if (arg === "--mode=search-v2") mode = "search-v2";
     const mp = arg.match(/^--pairs=(\d+)$/);
     if (mp) pairs = Math.max(2, Number(mp[1]));
     const ms = arg.match(/^--seed=(\d+)$/);
@@ -53,7 +56,7 @@ function parseCli(): {
     const may = arg.match(/^--asym=(\d+)$/);
     if (may) asymPairs = Math.max(0, Number(may[1]));
   }
-  return { pairs, seed, alphas, asymPairs };
+  return { mode, pairs, seed, alphas, asymPairs };
 }
 
 function createRng(seed: number): () => number {
@@ -217,7 +220,8 @@ function runHeadToHead(
   teamHybridIn: PokemonSet[],
   teamV1In: PokemonSet[],
   alpha: number,
-  group: "emerald" | "ou" | "asym"
+  group: "emerald" | "ou" | "asym",
+  abMode: "hybrid" | "search-v2" = "hybrid"
 ): MatchSummary {
   const team1 = teamHybridIn.map((s) => ({ ...s, moves: [...s.moves] }));
   const team2 = teamV1In.map((s) => ({ ...s, moves: [...s.moves] }));
@@ -262,9 +266,15 @@ function runHeadToHead(
         "OPEN"
       );
 
-      process.env.USE_VALUE_NET = "true";
-      process.env.VALUE_NET_MODE = process.env.VALUE_NET_MODE ?? "tiebreaker";
-      process.env.VALUE_NET_ALPHA = String(alpha);
+      if (abMode === "search-v2") {
+        process.env.USE_VALUE_NET = "false";
+        process.env.USE_DEEP_SEARCH = "true";
+      } else {
+        process.env.USE_VALUE_NET = "true";
+        process.env.VALUE_NET_MODE = process.env.VALUE_NET_MODE ?? "tiebreaker";
+        process.env.VALUE_NET_ALPHA = String(alpha);
+        process.env.USE_DEEP_SEARCH = "false";
+      }
       const t0 = performance.now();
       const action1 = hybridAgent.decideAction(obs1, { deterministic: true });
       hybridTimingsMs.push(performance.now() - t0);
@@ -289,6 +299,7 @@ function runHeadToHead(
       );
 
       process.env.USE_VALUE_NET = "false";
+      process.env.USE_DEEP_SEARCH = "false";
       const t0 = performance.now();
       const action2 = v1Agent.decideAction(obs2, { deterministic: true });
       v1TimingsMs.push(performance.now() - t0);
@@ -331,8 +342,17 @@ function summarizeGroup(items: MatchSummary[]): {
   return { wins, losses, draws, winRatePct };
 }
 
+function calcLatencyStats(times: number[]): { avg: string; p99: string; max: string } {
+  if (times.length === 0) return { avg: "0.00", p99: "0.00", max: "0.00" };
+  const sorted = [...times].sort((a, b) => a - b);
+  const avg = (sorted.reduce((s, t) => s + t, 0) / sorted.length).toFixed(2);
+  const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))].toFixed(2);
+  const max = sorted[sorted.length - 1].toFixed(2);
+  return { avg, p99, max };
+}
+
 function main(): void {
-  const { pairs: numPairs, seed, alphas, asymPairs } = parseCli();
+  const { mode: abMode, pairs: numPairs, seed, alphas, asymPairs } = parseCli();
   const trainersPath = path.resolve(process.cwd(), "data/emerald_trainers.json");
   const priorsPath = path.resolve(process.cwd(), "data/gen3_meta_priors.json");
   const trainers = JSON.parse(fs.readFileSync(trainersPath, "utf8")) as TrainerData[];
@@ -343,14 +363,12 @@ function main(): void {
 
   for (let i = 0; i < numPairs; i++) {
     if (i % 2 === 0) {
-      // 50% Gen 3 OU (6v6)
       pairs.push({
         group: "ou",
         teamA: sampleOuTeam(priors, 6, rng),
         teamB: sampleOuTeam(priors, 6, rng),
       });
     } else {
-      // 50% Emerald Trainers (2v2 / 3v3 / 4v4 / 6v6)
       const eligible = trainers.filter((t) => t.party.length >= 2);
       const tA = eligible[Math.floor(rng() * eligible.length)];
       const avgLv = tA.party.reduce((s, p) => s + p.level, 0) / tA.party.length;
@@ -371,13 +389,15 @@ function main(): void {
     }
   }
 
-  console.log(`\n=== HEAD-TO-HEAD A/B TEST: Hybrid vs Expectimax v1 (seed=${seed}, ${numPairs} mirrored pairs = ${numPairs * 2} matches/alpha) ===\n`);
+  const label = abMode === "search-v2" ? "v2-search vs Expectimax v1" : "Hybrid vs Expectimax v1";
+  const runAlphas = abMode === "search-v2" ? [0] : alphas;
+  console.log(`\n=== HEAD-TO-HEAD A/B TEST: ${label} (seed=${seed}, ${numPairs} mirrored pairs = ${numPairs * 2} matches) ===\n`);
 
-  for (const alpha of alphas) {
+  for (const alpha of runAlphas) {
     const results: MatchSummary[] = [];
     for (const pair of pairs) {
-      results.push(runHeadToHead(pair.teamA, pair.teamB, alpha, pair.group));
-      results.push(runHeadToHead(pair.teamB, pair.teamA, alpha, pair.group));
+      results.push(runHeadToHead(pair.teamA, pair.teamB, alpha, pair.group, abMode));
+      results.push(runHeadToHead(pair.teamB, pair.teamA, alpha, pair.group, abMode));
     }
 
     const total = summarizeGroup(results);
@@ -386,45 +406,45 @@ function main(): void {
     const avgTurns = (results.reduce((s, r) => s + r.turns, 0) / results.length).toFixed(2);
     const loops = results.filter((r) => r.looped).length;
     const tbTotal = results.reduce((s, r) => s + r.tieBreakerTriggers, 0);
-    const hTimes = results.flatMap((r) => r.hybridTimingsMs);
-    const vTimes = results.flatMap((r) => r.v1TimingsMs);
-    const hAvg = (hTimes.reduce((s, t) => s + t, 0) / Math.max(1, hTimes.length)).toFixed(2);
-    const hMax = (hTimes.length > 0 ? Math.max(...hTimes) : 0).toFixed(2);
-    const vAvg = (vTimes.reduce((s, t) => s + t, 0) / Math.max(1, vTimes.length)).toFixed(2);
+    const hStats = calcLatencyStats(results.flatMap((r) => r.hybridTimingsMs));
+    const vStats = calcLatencyStats(results.flatMap((r) => r.v1TimingsMs));
+    const tag = abMode === "search-v2" ? "[v2-search]" : `[alpha=${alpha.toFixed(2)}]`;
 
     console.log(
-      `[alpha=${alpha.toFixed(2)}] W/L/D = ${total.wins}/${total.losses}/${total.draws} | ` +
-        `Hybrid WinRate = ${total.winRatePct}% | ` +
+      `${tag} W/L/D = ${total.wins}/${total.losses}/${total.draws} | ` +
+        `WinRate = ${total.winRatePct}% | ` +
         `Emerald=${em.winRatePct}% (${em.wins}/${em.losses}) | ` +
         `OU_6v6=${ou.winRatePct}% (${ou.wins}/${ou.losses}) | ` +
-        `tbTriggers=${tbTotal} | avgTurns=${avgTurns}, loops=${loops} | ` +
-        `Hybrid=${hAvg}ms (max ${hMax}ms) vs v1=${vAvg}ms`
+        `tb=${tbTotal} | avgTurns=${avgTurns}, loops=${loops} | ` +
+        `Candidate avg=${hStats.avg}ms p99=${hStats.p99}ms max=${hStats.max}ms vs v1 avg=${vStats.avg}ms`
     );
   }
 
   if (asymPairs > 0) {
-    console.log(`\n=== ASYMMETRIC DISADVANTAGED TRAINER CHECK (4v6 / 5v6, ${asymPairs} pairs = ${asymPairs * 2} matches/alpha) ===\n`);
+    console.log(`\n=== ASYMMETRIC DISADVANTAGED TRAINER CHECK (3v6 / 4v6 / 5v6, ${asymPairs} pairs) ===\n`);
     const asymList: Array<{ smallTeam: PokemonSet[]; fullTeam: PokemonSet[] }> = [];
     for (let i = 0; i < asymPairs; i++) {
-      const smallSize = i % 2 === 0 ? 4 : 5;
+      const smallSize = [3, 4, 5][i % 3];
       asymList.push({
         smallTeam: sampleOuTeam(priors, smallSize, rng),
         fullTeam: sampleOuTeam(priors, 6, rng),
       });
     }
-    for (const alpha of alphas) {
-      let hybridSmallWins = 0;
+    for (const alpha of runAlphas) {
+      let candSmallWins = 0;
       let v1SmallWins = 0;
-      let hybridTb = 0;
+      const candTimings: number[] = [];
       for (const item of asymList) {
-        const rH = runHeadToHead(item.smallTeam, item.fullTeam, alpha, "asym");
-        if (rH.hybridResult === "win") hybridSmallWins++;
-        hybridTb += rH.tieBreakerTriggers;
-        const rV = runHeadToHead(item.fullTeam, item.smallTeam, alpha, "asym");
+        const rC = runHeadToHead(item.smallTeam, item.fullTeam, alpha, "asym", abMode);
+        if (rC.hybridResult === "win") candSmallWins++;
+        candTimings.push(...rC.hybridTimingsMs);
+        const rV = runHeadToHead(item.fullTeam, item.smallTeam, alpha, "asym", abMode);
         if (rV.hybridResult === "loss") v1SmallWins++;
       }
+      const st = calcLatencyStats(candTimings);
+      const tag = abMode === "search-v2" ? "v2-search" : `alpha=${alpha.toFixed(2)}`;
       console.log(
-        `[Asym 4v6/5v6 alpha=${alpha.toFixed(2)}] Hybrid(small)=${hybridSmallWins}/${asymPairs} (${((hybridSmallWins / asymPairs) * 100).toFixed(1)}%) vs v1(small)=${v1SmallWins}/${asymPairs} (${((v1SmallWins / asymPairs) * 100).toFixed(1)}%) | tbTriggers=${hybridTb}`
+        `[Asym 3v6/4v6/5v6 ${tag}] Candidate(small)=${candSmallWins}/${asymPairs} (${((candSmallWins / asymPairs) * 100).toFixed(1)}%) vs v1(small)=${v1SmallWins}/${asymPairs} (${((v1SmallWins / asymPairs) * 100).toFixed(1)}%) | avg=${st.avg}ms p99=${st.p99}ms max=${st.max}ms`
       );
     }
   }
