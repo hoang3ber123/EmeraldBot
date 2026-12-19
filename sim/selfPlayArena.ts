@@ -115,7 +115,7 @@ function simPokemonToState(
     hpPercent,
     status: mapSimStatus(mon.status),
     types: [...mon.types],
-    ability: mon.ability || null,
+    ability: mon.getAbility().name || null,
     item: mon.item || null,
     moves,
     boosts: {

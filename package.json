@@ -12,7 +12,8 @@
     "arena": "tsx sim/selfPlayArena.ts",
     "gen:data": "tsx sim/generateDataset.ts",
     "train:value": "python3 scripts/train_value_net.py",
-    "ab:test": "tsx sim/abTest.ts"
+    "ab:test": "tsx sim/abTest.ts",
+    "e4:gauntlet": "tsx sim/e4Gauntlet.ts"
   },
   "dependencies": {
     "@pkmn/sim": "^0.1.0",

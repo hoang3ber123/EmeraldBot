@@ -9,6 +9,10 @@ import type {
 
 const gen3 = Generations.get(3);
 
+export function normalizeId(val: string | null | undefined): string {
+  return (val ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 const GEN3_SPECIAL_TYPES = new Set<string>([
   "Fire",
   "Water",
@@ -178,7 +182,7 @@ export function calcSpikesDamagePercent(
   if (layers <= 0) {
     return 0;
   }
-  if (mon.types.includes("Flying") || mon.ability === "Levitate") {
+  if (mon.types.includes("Flying") || normalizeId(mon.ability) === "levitate") {
     return 0;
   }
   if (layers === 1) {

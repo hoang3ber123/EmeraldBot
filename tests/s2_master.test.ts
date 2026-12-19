@@ -350,4 +350,159 @@ describe("S2 Master: Team-Aware Lead Selector & Adaptive Opponent Model", () => 
       expect(action.moveName).toBe("Drill Peck");
     }
   });
+
+  it("matches lowercase and PascalCase abilities (intimidate vs Intimidate) and penalizes single-immunity BLIND leads", () => {
+    process.env.USE_SMART_LEAD = "true";
+
+    const shiftry = makeMon({
+      species: "Shiftry",
+      level: 48,
+      types: ["Grass", "Dark"],
+      ability: "chlorophyll",
+      moves: [
+        { name: "Torment", pp: 24, maxPp: 24, disabled: false },
+        { name: "Double Team", pp: 24, maxPp: 24, disabled: false },
+        { name: "Swagger", pp: 24, maxPp: 24, disabled: false },
+        { name: "Extrasensory", pp: 32, maxPp: 32, disabled: false },
+      ],
+    });
+    const mightyenaLower = makeMon({
+      species: "Mightyena",
+      level: 46,
+      types: ["Dark"],
+      ability: "intimidate",
+      moves: [
+        { name: "Roar", pp: 32, maxPp: 32, disabled: false },
+        { name: "Double-Edge", pp: 24, maxPp: 24, disabled: false },
+        { name: "Sand Attack", pp: 24, maxPp: 24, disabled: false },
+        { name: "Crunch", pp: 24, maxPp: 24, disabled: false },
+      ],
+    });
+    const mightyenaPascal = { ...mightyenaLower, ability: "Intimidate" };
+
+    expect(selectOptimalLead([shiftry, mightyenaLower], null, "BLIND")).toBe(1);
+    expect(selectOptimalLead([shiftry, mightyenaPascal], null, "BLIND")).toBe(1);
+  });
+
+  it("breaks tied SWITCH scores in favor of Intimidate/teammates instead of throwing Ace Absol in", () => {
+    process.env.USE_VALUE_NET = "false";
+    process.env.USE_DEEP_SEARCH = "true";
+    process.env.USE_SMART_LEAD = "true";
+    process.env.USE_OPPONENT_MODEL = "false";
+
+    const agent = new MasterBattleAgent();
+    const shiftry = makeMon({
+      species: "Shiftry",
+      level: 48,
+      types: ["Grass", "Dark"],
+      ability: "Chlorophyll",
+      isActive: true,
+      moves: [
+        { name: "Torment", pp: 24, maxPp: 24, disabled: false },
+        { name: "Double Team", pp: 24, maxPp: 24, disabled: false },
+        { name: "Swagger", pp: 24, maxPp: 24, disabled: false },
+        { name: "Extrasensory", pp: 32, maxPp: 32, disabled: false },
+      ],
+    });
+    const absolAce = makeMon({
+      species: "Absol",
+      level: 49,
+      types: ["Dark"],
+      ability: "Pressure",
+      item: "Sitrus Berry",
+      moves: [
+        { name: "Aerial Ace", pp: 32, maxPp: 32, disabled: false },
+        { name: "Rock Slide", pp: 16, maxPp: 16, disabled: false },
+        { name: "Swords Dance", pp: 32, maxPp: 32, disabled: false },
+        { name: "Slash", pp: 32, maxPp: 32, disabled: false },
+      ],
+    });
+    const mightyena = makeMon({
+      species: "Mightyena",
+      level: 46,
+      types: ["Dark"],
+      ability: "Intimidate",
+      moves: [
+        { name: "Roar", pp: 32, maxPp: 32, disabled: false },
+        { name: "Double-Edge", pp: 24, maxPp: 24, disabled: false },
+        { name: "Sand Attack", pp: 24, maxPp: 24, disabled: false },
+        { name: "Crunch", pp: 24, maxPp: 24, disabled: false },
+      ],
+    });
+    const foeShiftry = makeMon({
+      species: "Shiftry",
+      level: 48,
+      types: ["Grass", "Dark"],
+      ability: "Chlorophyll",
+      isActive: true,
+      moves: [
+        { name: "Torment", pp: 24, maxPp: 24, disabled: false },
+        { name: "Double Team", pp: 24, maxPp: 24, disabled: false },
+        { name: "Swagger", pp: 24, maxPp: 24, disabled: false },
+        { name: "Extrasensory", pp: 32, maxPp: 32, disabled: false },
+      ],
+    });
+
+    const obs: BattleObservation = {
+      turn: 2,
+      mode: "BLIND",
+      weather: "None",
+      forceSwitch: false,
+      botSide: {
+        active: shiftry,
+        party: [shiftry, absolAce, mightyena],
+        spikesLayers: 0,
+        reflectTurns: 0,
+        lightScreenTurns: 0,
+        safeguardTurns: 0,
+        mistTurns: 0,
+      },
+      playerSide: {
+        active: foeShiftry,
+        party: [foeShiftry],
+        spikesLayers: 0,
+        reflectTurns: 0,
+        lightScreenTurns: 0,
+        safeguardTurns: 0,
+        mistTurns: 0,
+      },
+      recentEvents: [],
+    };
+
+    const action = agent.decideAction(obs, { deterministic: true });
+    expect(action.type === "SWITCH" && action.species === "Absol").toBe(false);
+  });
+
+  it("does not bench a dominant BLIND Ace behind a weaker Intimidate mon lacking dedicated support", () => {
+    process.env.USE_SMART_LEAD = "true";
+
+    const mightyena = makeMon({
+      species: "Mightyena",
+      level: 46,
+      types: ["Dark"],
+      ability: "Intimidate",
+      moves: [
+        { name: "Roar", pp: 32, maxPp: 32, disabled: false },
+        { name: "Double-Edge", pp: 24, maxPp: 24, disabled: false },
+        { name: "Sand Attack", pp: 24, maxPp: 24, disabled: false },
+        { name: "Crunch", pp: 24, maxPp: 24, disabled: false },
+      ],
+    });
+    const absolAce = makeMon({
+      species: "Absol",
+      level: 49,
+      types: ["Dark"],
+      ability: "Pressure",
+      item: "Sitrus Berry",
+      moves: [
+        { name: "Aerial Ace", pp: 32, maxPp: 32, disabled: false },
+        { name: "Rock Slide", pp: 16, maxPp: 16, disabled: false },
+        { name: "Swords Dance", pp: 32, maxPp: 32, disabled: false },
+        { name: "Slash", pp: 32, maxPp: 32, disabled: false },
+      ],
+    });
+
+    const leadIdx = selectOptimalLead([mightyena, absolAce], null, "BLIND");
+    expect(leadIdx).toBe(1); // Absol Ace leads in BLIND when no dedicated Spikes/Weather/Status lead exists
+  });
 });

@@ -13,6 +13,7 @@ import {
   evaluateBoardState,
   getEffectiveSpeed,
   isGen3PhysicalType,
+  normalizeId,
   type DamageCalcResult,
 } from "./gen3Evaluator.js";
 import { filterObservation } from "./observationFilter.js";
@@ -76,7 +77,7 @@ const STAT_DEBUFF_MOVES: Record<string, StatDebuffSpec> = {
   "Cotton Spore": { stat: "spe", stages: 2 },
 };
 
-const ALL_STAT_DROP_IMMUNE_ABILITIES = new Set(["Clear Body", "White Smoke"]);
+const ALL_STAT_DROP_IMMUNE_ABILITIES = new Set(["clearbody", "whitesmoke"]);
 
 interface TurnHistoryEntry {
   turn: number;
@@ -135,9 +136,10 @@ function getMoveData(moveName: string): { accuracy: number; type: string; catego
 
 function getEffectiveSpeedWithWeather(mon: PokemonState, weather: WeatherType): number {
   let speed = getEffectiveSpeed(mon);
-  if (weather === "Rain" && mon.ability === "Swift Swim") {
+  const ab = normalizeId(mon.ability);
+  if (weather === "Rain" && ab === "swiftswim") {
     speed *= 2;
-  } else if (weather === "Sun" && mon.ability === "Chlorophyll") {
+  } else if (weather === "Sun" && ab === "chlorophyll") {
     speed *= 2;
   }
   return speed;
@@ -402,7 +404,7 @@ export class MasterBattleAgent {
     validSwitches: { mon: PokemonState; index: 0 | 1 | 2 | 3 | 4 | 5 }[]
   ): BotAction | null {
     // Anti-Cheese: Shedinja / Wonder Guard
-    if (playerActive.species === "Shedinja" || playerActive.ability === "Wonder Guard") {
+    if (playerActive.species === "Shedinja" || normalizeId(playerActive.ability) === "wonderguard") {
       for (const m of validMoves) {
         const moveInfo = getMoveData(m.slot.name);
         if (
@@ -461,8 +463,21 @@ export class MasterBattleAgent {
       }
     }
 
-    // Setup check
-    if (botActive.hpPercent >= 45 && oppMaxDmg < botActive.hpPercent) {
+    // Setup check (skip if bot already has a guaranteed KO this turn)
+    let hasGuaranteedKO = false;
+    for (const m of validMoves) {
+      if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+      const d = calcGen3Damage(botActive, playerActive, m.slot.name, {
+        weather: obs.weather,
+        isReflect: obs.playerSide.reflectTurns > 0,
+        isLightScreen: obs.playerSide.lightScreenTurns > 0,
+      });
+      if (d.minPercent >= playerActive.hpPercent) {
+        hasGuaranteedKO = true;
+        break;
+      }
+    }
+    if (!hasGuaranteedKO && botActive.hpPercent >= 45 && oppMaxDmg < botActive.hpPercent) {
       const setupMove = validMoves.find((m) => SETUP_MOVES.has(m.slot.name));
       if (setupMove) {
         const botSpeed = getEffectiveSpeedWithWeather(botActive, obs.weather);
@@ -1047,7 +1062,7 @@ export class MasterBattleAgent {
     }
 
     const oppHasBoosts = plA.boosts.atk > 0 || plA.boosts.spa > 0 || plA.boosts.spe > 0;
-    const isEndgameSelfKO = botAlive >= 2 && plAlive === 1;
+    const isEndgameSelfKO = obs.mode === "OPEN" && botAlive >= 2 && plAlive === 1;
     const validMoves = getValidMoves(botA).filter((m) => {
       if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") {
         return botA.hpPercent <= 35 || oppHasBoosts || isEndgameSelfKO;
@@ -1202,7 +1217,18 @@ export class MasterBattleAgent {
         expectedScore -= 80;
       }
 
-      return expectedScore - depth * 0.1;
+      // Tie-breaker for equivalent switches: prefer Intimidate & strong matchup, preserve highest-level Ace if teammates exist
+      const maxPartyLvl = Math.max(
+        ...obs.botSide.party.filter((p) => !p.fainted && p.hpPercent > 0).map((p) => p.level)
+      );
+      const aliveTeammates = obs.botSide.party.filter((p) => !p.fainted && p.hpPercent > 0 && !p.isActive).length;
+      const isTargetAce = aliveTeammates >= 2 && targetMon.level >= maxPartyLvl;
+      const switchTieBreaker =
+        (normalizeId(targetMon.ability) === "intimidate" ? 2 : 0) +
+        Math.min(3, targetBestDmgOnOpp * 0.03) -
+        (isTargetAce ? 2 : 0);
+
+      return expectedScore + switchTieBreaker - depth * 0.1;
     }
 
     // MOVE action (Delta-HP with Speed order & average damage)
@@ -1217,7 +1243,7 @@ export class MasterBattleAgent {
     const playerAliveCount = obs.playerSide.party.filter(
       (p) => !p.fainted && p.hpPercent > 0
     ).length;
-    const isEndgameSelfKO = botAliveCount >= 2 && playerAliveCount === 1;
+    const isEndgameSelfKO = obs.mode === "OPEN" && botAliveCount >= 2 && playerAliveCount === 1;
 
     const isSelfKO = action.moveName === "Explosion" || action.moveName === "Self-Destruct";
     const oppHasBoosts =
@@ -1357,16 +1383,16 @@ export class MasterBattleAgent {
           action.moveName === "Stun Spore"
         ) {
           const oppTypes = playerActive.types;
-          const oppAbility = playerActive.ability;
+          const oppAbility = normalizeId(playerActive.ability);
           const isImmuneToxic =
             (action.moveName === "Toxic" || action.moveName === "Poison Powder") &&
-            (oppTypes.includes("Steel") || oppTypes.includes("Poison") || oppAbility === "Immunity");
+            (oppTypes.includes("Steel") || oppTypes.includes("Poison") || oppAbility === "immunity");
           const isImmuneTwave =
             action.moveName === "Thunder Wave" &&
-            (oppTypes.includes("Ground") || oppAbility === "Limber" || oppAbility === "Volt Absorb");
+            (oppTypes.includes("Ground") || oppAbility === "limber" || oppAbility === "voltabsorb");
           const isImmuneWisp =
             action.moveName === "Will-O-Wisp" &&
-            (oppTypes.includes("Fire") || oppAbility === "Water Veil");
+            (oppTypes.includes("Fire") || oppAbility === "waterveil");
 
           if (
             (!oppStatusNone && action.moveName !== "Yawn") ||
@@ -1487,9 +1513,9 @@ export class MasterBattleAgent {
     if (action.type === "MOVE" && playerActive && !playerActive.fainted) {
       const debuff = STAT_DEBUFF_MOVES[action.moveName];
       if (debuff) {
-        const ability = playerActive.ability ?? "";
+        const ability = normalizeId(playerActive.ability);
         const blockedByAll = ALL_STAT_DROP_IMMUNE_ABILITIES.has(ability);
-        const blockedByHyper = ability === "Hyper Cutter" && debuff.stat === "atk";
+        const blockedByHyper = ability === "hypercutter" && debuff.stat === "atk";
         if (!blockedByAll && !blockedByHyper) {
           playerActive.boosts[debuff.stat] = Math.max(
             -6,
@@ -1500,15 +1526,15 @@ export class MasterBattleAgent {
         action.moveName === "Thunder Wave" &&
         (!playerActive.status || playerActive.status === "none") &&
         !playerActive.types.includes("Ground") &&
-        playerActive.ability !== "Limber" &&
-        playerActive.ability !== "Volt Absorb"
+        normalizeId(playerActive.ability) !== "limber" &&
+        normalizeId(playerActive.ability) !== "voltabsorb"
       ) {
         playerActive.status = "par";
       } else if (
         action.moveName === "Will-O-Wisp" &&
         (!playerActive.status || playerActive.status === "none") &&
         !playerActive.types.includes("Fire") &&
-        playerActive.ability !== "Water Veil"
+        normalizeId(playerActive.ability) !== "waterveil"
       ) {
         playerActive.status = "brn";
       } else if (
@@ -1516,7 +1542,7 @@ export class MasterBattleAgent {
         (!playerActive.status || playerActive.status === "none") &&
         !playerActive.types.includes("Steel") &&
         !playerActive.types.includes("Poison") &&
-        playerActive.ability !== "Immunity"
+        normalizeId(playerActive.ability) !== "immunity"
       ) {
         playerActive.status = "tox";
       } else if (action.moveName === "Spikes") {
@@ -1723,12 +1749,13 @@ export class MasterBattleAgent {
       return 0;
     }
 
-    if (playerActive.ability && ALL_STAT_DROP_IMMUNE_ABILITIES.has(playerActive.ability)) {
+    const oppAb = normalizeId(playerActive.ability);
+    if (oppAb && ALL_STAT_DROP_IMMUNE_ABILITIES.has(oppAb)) {
       return 0;
     }
 
     if (spec.stat === "atk") {
-      if (playerActive.ability === "Hyper Cutter" || playerActive.boosts.atk <= -2) {
+      if (oppAb === "hypercutter" || playerActive.boosts.atk <= -2) {
         return 0;
       }
       const physicalOppMoves = oppMoves.filter((om) => {
