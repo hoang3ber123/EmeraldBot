@@ -1,6 +1,6 @@
 import { Generations, Move } from "@smogon/calc";
 import { getSmartLeadEnabled } from "./config.js";
-import { calcGen3Damage, getEffectiveSpeed } from "./gen3Evaluator.js";
+import { calcGen3Damage, getEffectiveSpeed, normalizeId } from "./gen3Evaluator.js";
 import type { BotMode, PokemonState, WeatherType } from "./types.js";
 
 const gen3 = Generations.get(3);
@@ -74,7 +74,7 @@ function scoreOpenLead(
 
   for (const stabType of checkedTypes) {
     let eff = getTypeEffectiveness(stabType, candidate.types);
-    if (stabType === "Ground" && candidate.ability === "Levitate") {
+    if (stabType === "Ground" && normalizeId(candidate.ability) === "levitate") {
       eff = 0;
     }
     if (eff === 0) score += 45;
@@ -84,7 +84,7 @@ function scoreOpenLead(
 
   // 2. Level & Speed advantage
   score += (candidate.level - playerLead.level) * 8;
-  if (candidate.ability === "Truant") {
+  if (normalizeId(candidate.ability) === "truant") {
     score -= 55;
   }
   const botSpeed = getEffectiveSpeed(candidate);
@@ -150,7 +150,7 @@ function scoreOpenLead(
     ];
     const hasSpikes = (candidate.moves ?? []).some((m) => m.pp > 0 && !m.disabled && m.name === "Spikes");
     const hasSupport =
-      candidate.ability === "Intimidate" ||
+      normalizeId(candidate.ability) === "intimidate" ||
       (candidate.moves ?? []).some((m) => m.pp > 0 && !m.disabled && supportMoves.includes(m.name));
     if (hasSpikes && oppMaxDmgOnCandidate < 35) {
       score += 28;
@@ -162,26 +162,53 @@ function scoreOpenLead(
   return score;
 }
 
+const COMMON_IMMUNITY_TYPES = new Set(["Psychic", "Normal", "Fighting", "Electric", "Ground"]);
+
 function scoreBlindLead(candidate: PokemonState): number {
   let score = 0;
   const moveNames = (candidate.moves ?? []).map((m) => m.name);
+  const ab = normalizeId(candidate.ability);
 
   if (moveNames.includes("Spikes")) score += 40;
-  if (
-    candidate.ability === "Sand Stream" ||
-    candidate.ability === "Drizzle" ||
-    candidate.ability === "Drought"
-  ) {
+  if (ab === "sandstream" || ab === "drizzle" || ab === "drought") {
     score += 35;
   }
-  if (candidate.ability === "Intimidate") score += 25;
+  // Intimidate is often more valuable as a mid-game switch-in in BLIND mode
+  if (ab === "intimidate") score += 6;
+  if (moveNames.some((m) => SETUP_MOVES.has(m))) score += 4;
 
   const statusMoves = ["Thunder Wave", "Will-O-Wisp", "Sleep Powder", "Spore", "Toxic"];
   if (moveNames.some((m) => statusMoves.includes(m))) {
     score += 25;
   }
 
-  // Speed utility
+  // Penalize Blind Lead if ALL attacking moves share a single commonly-immunized type
+  const attackingTypes = new Set<string>();
+  let strongMoveCount = 0;
+  for (const m of candidate.moves ?? []) {
+    if (m.pp <= 0 || m.disabled) continue;
+    try {
+      const info = new Move(gen3, m.name);
+      if (info.category !== "Status" && info.bp > 0) {
+        attackingTypes.add(info.type);
+        if (info.bp >= 70) strongMoveCount++;
+      }
+    } catch {
+      // ignore unknown moves
+    }
+  }
+  if (attackingTypes.size === 1) {
+    const onlyType = Array.from(attackingTypes)[0];
+    if (COMMON_IMMUNITY_TYPES.has(onlyType)) {
+      score -= 28;
+    }
+  } else if (attackingTypes.size >= 2 && strongMoveCount >= 2) {
+    score += 8;
+  }
+
+  // Level, item, and speed utility
+  score += Math.floor(candidate.level / 2);
+  if (candidate.item === "Sitrus Berry" || candidate.item === "Leftovers") score += 6;
   score += Math.min(25, Math.floor(getEffectiveSpeed(candidate) / 10));
 
   return score;
@@ -229,7 +256,7 @@ function computeAceValue(mon: PokemonState): number {
   if (moveNames.some((m) => SETUP_MOVES.has(m))) val += 18;
   if (moveNames.some((m) => RECOVERY_MOVES.has(m))) val += 10;
   if (getEffectiveSpeed(mon) >= 90) val += 8;
-  if (mon.ability === "Truant") val -= 20;
+  if (normalizeId(mon.ability) === "truant") val -= 20;
   if (mon.item === "Leftovers" || mon.item === "Sitrus Berry") val += 6;
   return val;
 }
@@ -351,19 +378,34 @@ export function selectOptimalLead(
       if (aceEntry) {
         if (mode === "OPEN" && playerLead) {
           const foeHasStatus = (playerLead.moves ?? []).some((m) => LEAD_STATUS_THREATS.has(m.name));
-          if (!aceEntry.canCleanWin && (aceEntry.oppThreat >= 35 || foeHasStatus)) {
-            aceEntry.score -= aliveCount <= 4 ? 38 : 28;
+          const isDisadvantagedTeam = playerParty !== null && aliveCount < playerParty.length;
+          if (!aceEntry.canCleanWin && (aceEntry.oppThreat >= 35 || foeHasStatus || isDisadvantagedTeam)) {
+            aceEntry.score -= isDisadvantagedTeam || aliveCount <= 4 ? 38 : 28;
           }
         } else {
+          // In BLIND mode, only preserve Ace if another teammate is a dedicated Spikes/Weather/Status lead
+          const hasDedicatedSupportTeammate = botParty.some((m, idx) => {
+            if (idx === aceIdx || m.fainted || m.hpPercent <= 0) return false;
+            const mNames = (m.moves ?? []).map((mv) => mv.name);
+            const mAb = normalizeId(m.ability);
+            return (
+              mNames.includes("Spikes") ||
+              mAb === "sandstream" ||
+              mAb === "drizzle" ||
+              mAb === "drought" ||
+              mNames.some((mv) => ["Thunder Wave", "Will-O-Wisp", "Sleep Powder", "Spore", "Toxic"].includes(mv))
+            );
+          });
           const aceMon = botParty[aceIdx];
           const moveNames = (aceMon.moves ?? []).map((m) => m.name);
+          const aceAb = normalizeId(aceMon.ability);
           const isDedicatedLead =
             moveNames.includes("Spikes") ||
-            aceMon.ability === "Sand Stream" ||
-            aceMon.ability === "Drizzle" ||
-            aceMon.ability === "Drought";
-          if (!isDedicatedLead) {
-            aceEntry.score -= aliveCount <= 4 ? 30 : 22;
+            aceAb === "sandstream" ||
+            aceAb === "drizzle" ||
+            aceAb === "drought";
+          if (!isDedicatedLead && hasDedicatedSupportTeammate) {
+            aceEntry.score -= aliveCount <= 4 ? 20 : 14;
           }
         }
       }

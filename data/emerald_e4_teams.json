@@ -1,0 +1,170 @@
+[
+  {
+    "id": "sParty_Sidney",
+    "name": "Elite Four Sidney",
+    "shortName": "Sidney",
+    "party": [
+      {
+        "species": "Mightyena",
+        "level": 46,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Roar", "Double-Edge", "Sand Attack", "Crunch"]
+      },
+      {
+        "species": "Shiftry",
+        "level": 48,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Torment", "Double Team", "Swagger", "Extrasensory"]
+      },
+      {
+        "species": "Cacturne",
+        "level": 46,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Leech Seed", "Faint Attack", "Needle Arm", "Cotton Spore"]
+      },
+      {
+        "species": "Crawdaunt",
+        "level": 48,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Surf", "Swords Dance", "Strength", "Facade"]
+      },
+      {
+        "species": "Absol",
+        "level": 49,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": ["Aerial Ace", "Rock Slide", "Swords Dance", "Slash"]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Phoebe",
+    "name": "Elite Four Phoebe",
+    "shortName": "Phoebe",
+    "party": [
+      {
+        "species": "Dusclops",
+        "level": 48,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Shadow Punch", "Confuse Ray", "Curse", "Protect"]
+      },
+      {
+        "species": "Banette",
+        "level": 49,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Shadow Ball", "Grudge", "Will-O-Wisp", "Faint Attack"]
+      },
+      {
+        "species": "Sableye",
+        "level": 50,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Shadow Ball", "Double Team", "Night Shade", "Faint Attack"]
+      },
+      {
+        "species": "Banette",
+        "level": 49,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Shadow Ball", "Psychic", "Thunderbolt", "Facade"]
+      },
+      {
+        "species": "Dusclops",
+        "level": 51,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": ["Shadow Ball", "Ice Beam", "Rock Slide", "Earthquake"]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Glacia",
+    "name": "Elite Four Glacia",
+    "shortName": "Glacia",
+    "party": [
+      {
+        "species": "Sealeo",
+        "level": 50,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Encore", "Body Slam", "Hail", "Ice Ball"]
+      },
+      {
+        "species": "Glalie",
+        "level": 50,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Light Screen", "Crunch", "Icy Wind", "Ice Beam"]
+      },
+      {
+        "species": "Sealeo",
+        "level": 52,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Attract", "Double-Edge", "Hail", "Blizzard"]
+      },
+      {
+        "species": "Glalie",
+        "level": 52,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Shadow Ball", "Explosion", "Hail", "Ice Beam"]
+      },
+      {
+        "species": "Walrein",
+        "level": 53,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": ["Surf", "Body Slam", "Ice Beam", "Sheer Cold"]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Drake",
+    "name": "Elite Four Drake",
+    "shortName": "Drake",
+    "party": [
+      {
+        "species": "Shelgon",
+        "level": 52,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Rock Tomb", "Dragon Claw", "Protect", "Double-Edge"]
+      },
+      {
+        "species": "Altaria",
+        "level": 54,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Double-Edge", "Dragon Breath", "Dragon Dance", "Aerial Ace"]
+      },
+      {
+        "species": "Kingdra",
+        "level": 53,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Smokescreen", "Dragon Dance", "Surf", "Body Slam"]
+      },
+      {
+        "species": "Flygon",
+        "level": 53,
+        "iv": 30,
+        "heldItem": null,
+        "moves": ["Flamethrower", "Crunch", "Dragon Breath", "Earthquake"]
+      },
+      {
+        "species": "Salamence",
+        "level": 55,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": ["Flamethrower", "Dragon Claw", "Rock Slide", "Crunch"]
+      }
+    ]
+  }
+]
