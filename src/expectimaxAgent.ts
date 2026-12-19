@@ -1,6 +1,6 @@
 import { Generations, Move, toID } from "@smogon/calc";
 import { BeliefStateTracker } from "./beliefState.js";
-import { TIME_BUDGET_MS } from "./config.js";
+import { getValueNetConfig, TIME_BUDGET_MS } from "./config.js";
 import {
   calcGen3Damage,
   calcSpikesDamagePercent,
@@ -16,6 +16,7 @@ import type {
   PokemonState,
   WeatherType,
 } from "./types.js";
+import { evaluateWithValueNet } from "./valueNetwork.js";
 
 const gen3 = Generations.get(3);
 
@@ -154,6 +155,7 @@ function getValidSwitches(
 export class MasterBattleAgent {
   private beliefTracker: BeliefStateTracker;
   private history: TurnHistoryEntry[] = [];
+  private tieBreakerTriggers = 0;
 
   constructor(priorsPath?: string) {
     this.beliefTracker = new BeliefStateTracker(priorsPath);
@@ -161,6 +163,10 @@ export class MasterBattleAgent {
 
   public getBeliefTracker(): BeliefStateTracker {
     return this.beliefTracker;
+  }
+
+  public getTieBreakerTriggers(): number {
+    return this.tieBreakerTriggers;
   }
 
   public decideAction(
@@ -222,7 +228,7 @@ export class MasterBattleAgent {
       return tier2Action;
     }
 
-    // Tier 3 & 4: Bounded Expectimax with Iterative Deepening + Anti-Switch-Loop + Mixed Strategy
+    // Tier 3 & 4: Bounded Expectimax with Iterative Deepening + Anti-Switch-Loop + Tie-Breaker + Mixed Strategy
     const scoredActions = this.runBoundedExpectimax(
       obs,
       botActive,
@@ -233,7 +239,14 @@ export class MasterBattleAgent {
       hardCutoffMs
     );
 
-    const chosen = this.selectWithTier4(scoredActions, options.deterministic ?? false);
+    const tieBrokenActions = this.applyValueNetTieBreaker(
+      obs,
+      botActive,
+      playerActive,
+      scoredActions
+    );
+
+    const chosen = this.selectWithTier4(tieBrokenActions, options.deterministic ?? false);
     this.recordHistory(obs.turn, chosen, botActive.species);
     return chosen;
   }
@@ -559,6 +572,8 @@ export class MasterBattleAgent {
       score: 0,
     }));
 
+    const leafCache = new Map<string, number>();
+
     // Iterative Deepening: depth 1 -> 2 -> 3
     for (let depth = 1; depth <= 3; depth++) {
       if (performance.now() - startTime >= hardCutoffMs) {
@@ -579,7 +594,8 @@ export class MasterBattleAgent {
           oppMoves,
           depth,
           botBestNonKODmg,
-          benchEntry
+          benchEntry,
+          leafCache
         );
         nextScored.push({ action: item.action, score });
       }
@@ -602,7 +618,8 @@ export class MasterBattleAgent {
     oppMoves: OpponentMoveOption[],
     depth: number,
     botBestNonKODmg: number,
-    benchEntry: { bestBench: PokemonState | null; oppBestOnBench: number; benchWins1v1: boolean }
+    benchEntry: { bestBench: PokemonState | null; oppBestOnBench: number; benchWins1v1: boolean },
+    leafCache?: Map<string, number>
   ): number {
     let expectedScore = 0;
 
@@ -659,7 +676,17 @@ export class MasterBattleAgent {
         const matchupGain =
           isBotDisadvantaged && targetFlipsMatchup && !avoidSacrificeSwitch ? 45 : 0;
 
-        expectedScore += oppMove.weight * (matchupGain - myHpLost - 12);
+        const heuristicLeaf = matchupGain - myHpLost - 12;
+        const blendedLeaf = this.blendWithValueNet(
+          heuristicLeaf,
+          obs,
+          action,
+          remainingHp,
+          playerActive.hpPercent,
+          action.partyIndex,
+          leafCache
+        );
+        expectedScore += oppMove.weight * blendedLeaf;
       }
 
       if (this.isSwitchLoop(targetMon.species, botActive.species)) {
@@ -852,7 +879,7 @@ export class MasterBattleAgent {
         sacMomentumBonus = Math.min(18, Math.round(benchEntry.oppBestOnBench * 0.35));
       }
 
-      const score =
+      const heuristicLeaf =
         oppHpLost * 1.2 -
         myHpLost * 1.0 +
         koBonus +
@@ -861,10 +888,216 @@ export class MasterBattleAgent {
         sacMomentumBonus +
         desperationTieBreaker -
         faintPenalty;
-      expectedScore += oppMove.weight * score;
+      const blendedLeaf = this.blendWithValueNet(
+        heuristicLeaf,
+        obs,
+        action,
+        botHpAfter,
+        playerHpAfter,
+        null,
+        leafCache
+      );
+      expectedScore += oppMove.weight * blendedLeaf;
     }
 
     return expectedScore;
+  }
+
+  private buildLeafObservation(
+    obs: BattleObservation,
+    action: BotAction,
+    botHpAfter: number,
+    playerHpAfter: number,
+    switchTargetIndex: number | null
+  ): BattleObservation {
+    const botParty = obs.botSide.party.map((mon, idx) => {
+      if (switchTargetIndex !== null) {
+        if (idx === switchTargetIndex) {
+          return { ...mon, hpPercent: botHpAfter, fainted: botHpAfter <= 0, isActive: true };
+        }
+        return mon.isActive ? { ...mon, isActive: false } : mon;
+      }
+      if (mon.isActive) {
+        return { ...mon, hpPercent: botHpAfter, fainted: botHpAfter <= 0 };
+      }
+      return mon;
+    });
+
+    const botActive =
+      switchTargetIndex !== null
+        ? botParty[switchTargetIndex] ?? obs.botSide.active
+        : obs.botSide.active
+          ? { ...obs.botSide.active, hpPercent: botHpAfter, fainted: botHpAfter <= 0 }
+          : null;
+
+    const playerActive = obs.playerSide.active
+      ? {
+          ...obs.playerSide.active,
+          hpPercent: playerHpAfter,
+          fainted: playerHpAfter <= 0,
+          boosts: { ...obs.playerSide.active.boosts },
+        }
+      : null;
+
+    let playerSpikes = obs.playerSide.spikesLayers;
+    if (action.type === "MOVE" && playerActive && !playerActive.fainted) {
+      const debuff = STAT_DEBUFF_MOVES[action.moveName];
+      if (debuff) {
+        playerActive.boosts[debuff.stat] = Math.max(
+          -6,
+          playerActive.boosts[debuff.stat] - debuff.stages
+        );
+      } else if (
+        action.moveName === "Thunder Wave" &&
+        (!playerActive.status || playerActive.status === "none")
+      ) {
+        playerActive.status = "par";
+      } else if (
+        action.moveName === "Will-O-Wisp" &&
+        (!playerActive.status || playerActive.status === "none")
+      ) {
+        playerActive.status = "brn";
+      } else if (
+        action.moveName === "Toxic" &&
+        (!playerActive.status || playerActive.status === "none")
+      ) {
+        playerActive.status = "tox";
+      } else if (action.moveName === "Spikes") {
+        playerSpikes = Math.min(3, playerSpikes + 1);
+      }
+    }
+
+    const playerParty = obs.playerSide.party.map((mon) =>
+      mon.isActive && playerActive ? playerActive : mon
+    );
+
+    return {
+      ...obs,
+      botSide: { ...obs.botSide, active: botActive, party: botParty },
+      playerSide: {
+        ...obs.playerSide,
+        active: playerActive,
+        party: playerParty,
+        spikesLayers: playerSpikes,
+      },
+    };
+  }
+
+  private blendWithValueNet(
+    heuristicScore: number,
+    obs: BattleObservation,
+    action: BotAction,
+    botHpAfter: number,
+    playerHpAfter: number,
+    switchTargetIndex: number | null,
+    leafCache?: Map<string, number>
+  ): number {
+    const { enabled, mode, alpha, scoreScale } = getValueNetConfig();
+    if (!enabled || mode !== "blend" || alpha <= 0) {
+      return heuristicScore;
+    }
+
+    const actionKey =
+      action.type === "MOVE" ? `M:${action.moveName}` : `S:${action.partyIndex}`;
+    const cacheKey = `${actionKey}|${botHpAfter}|${playerHpAfter}`;
+    const cachedVn = leafCache?.get(cacheKey);
+    if (cachedVn !== undefined) {
+      return (1 - alpha) * heuristicScore + alpha * cachedVn;
+    }
+
+    const leafObs = this.buildLeafObservation(
+      obs,
+      action,
+      botHpAfter,
+      playerHpAfter,
+      switchTargetIndex
+    );
+    const winProb = evaluateWithValueNet(leafObs);
+    if (winProb === null) {
+      return heuristicScore;
+    }
+
+    const vnScore = (2 * winProb - 1) * scoreScale;
+    leafCache?.set(cacheKey, vnScore);
+    return (1 - alpha) * heuristicScore + alpha * vnScore;
+  }
+
+  private applyValueNetTieBreaker(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    scoredActions: ScoredAction[]
+  ): ScoredAction[] {
+    const { enabled, mode, alpha, scoreScale, minAliveTotal, tieGap } = getValueNetConfig();
+    if (!enabled || mode !== "tiebreaker" || alpha <= 0 || obs.mode !== "OPEN") {
+      return scoredActions;
+    }
+    if (scoredActions.length < 2) {
+      return scoredActions;
+    }
+
+    const botAlive = obs.botSide.party.filter((m) => !m.fainted && m.hpPercent > 0).length;
+    const oppAlive = obs.playerSide.party.filter((m) => !m.fainted && m.hpPercent > 0).length;
+    if (botAlive + oppAlive < minAliveTotal) {
+      return scoredActions;
+    }
+
+    const topScore = scoredActions[0].score;
+    const tiedCount = scoredActions.filter((a) => topScore - a.score <= tieGap).length;
+    if (tiedCount < 2) {
+      return scoredActions;
+    }
+
+    this.tieBreakerTriggers++;
+    const oppMaxOnBot = this.getMaxOpponentDamagePercent(playerActive, botActive, obs.weather);
+
+    const adjusted = scoredActions.map((item) => {
+      if (topScore - item.score > tieGap) {
+        return item;
+      }
+      if (item.action.type === "SWITCH" && this.isSwitchLoop(item.action.species, botActive.species)) {
+        return item;
+      }
+
+      let botHpAfter = botActive.hpPercent;
+      let playerHpAfter = playerActive.hpPercent;
+      let switchTargetIdx: number | null = null;
+
+      if (item.action.type === "SWITCH") {
+        switchTargetIdx = item.action.partyIndex;
+        const targetMon = obs.botSide.party[switchTargetIdx];
+        if (!targetMon) return item;
+        const spikesDmg = calcSpikesDamagePercent(targetMon, obs.botSide.spikesLayers);
+        const oppThreat = this.getMaxOpponentDamagePercent(playerActive, targetMon, obs.weather);
+        botHpAfter = Math.max(0, targetMon.hpPercent - spikesDmg - oppThreat);
+      } else {
+        const dmg = calcGen3Damage(botActive, playerActive, item.action.moveName, {
+          weather: obs.weather,
+          isReflect: obs.playerSide.reflectTurns > 0,
+          isLightScreen: obs.playerSide.lightScreenTurns > 0,
+        });
+        const avgDmg = (dmg.minPercent + dmg.maxPercent) / 2;
+        playerHpAfter = Math.max(0, playerActive.hpPercent - avgDmg);
+        const isSelfKO =
+          item.action.moveName === "Explosion" || item.action.moveName === "Self-Destruct";
+        botHpAfter = isSelfKO ? 0 : Math.max(0, botActive.hpPercent - oppMaxOnBot);
+      }
+
+      const leafObs = this.buildLeafObservation(
+        obs,
+        item.action,
+        botHpAfter,
+        playerHpAfter,
+        switchTargetIdx
+      );
+      const winProb = evaluateWithValueNet(leafObs);
+      if (winProb === null) return item;
+
+      const vnAdjust = alpha * (2 * winProb - 1) * scoreScale;
+      return { action: item.action, score: item.score + vnAdjust };
+    });
+
+    return adjusted.sort((a, b) => b.score - a.score);
   }
 
   private evaluateBenchCleanEntry(
