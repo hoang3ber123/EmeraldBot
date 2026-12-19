@@ -1,0 +1,24 @@
+{
+  "name": "emerald-battle-bot",
+  "version": "1.0.0",
+  "description": "Generation 3 Pokémon Emerald Battle Bot",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "parse:trainers": "tsx scripts/parse_trainers.ts",
+    "parse:symbols": "tsx scripts/parse_symbols.ts",
+    "server": "tsx src/server.ts",
+    "test": "vitest run",
+    "arena": "tsx sim/selfPlayArena.ts"
+  },
+  "dependencies": {
+    "@pkmn/sim": "^0.1.0",
+    "@smogon/calc": "^0.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

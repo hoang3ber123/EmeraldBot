@@ -1,0 +1,332 @@
+[
+  {
+    "id": "sParty_Wattson1",
+    "name": "Leader Wattson",
+    "party": [
+      {
+        "species": "Voltorb",
+        "level": 20,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Rollout",
+          "Spark",
+          "Self-Destruct",
+          "Shock Wave"
+        ]
+      },
+      {
+        "species": "Electrike",
+        "level": 20,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Shock Wave",
+          "Leer",
+          "Quick Attack",
+          "Howl"
+        ]
+      },
+      {
+        "species": "Magneton",
+        "level": 22,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Supersonic",
+          "Shock Wave",
+          "Thunder Wave",
+          "Sonic Boom"
+        ]
+      },
+      {
+        "species": "Manectric",
+        "level": 24,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": [
+          "Quick Attack",
+          "Thunder Wave",
+          "Shock Wave",
+          "Howl"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Norman1",
+    "name": "Leader Norman",
+    "party": [
+      {
+        "species": "Spinda",
+        "level": 27,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Teeter Dance",
+          "Psybeam",
+          "Facade",
+          "Encore"
+        ]
+      },
+      {
+        "species": "Vigoroth",
+        "level": 27,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Slash",
+          "Faint Attack",
+          "Facade",
+          "Encore"
+        ]
+      },
+      {
+        "species": "Linoone",
+        "level": 29,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Slash",
+          "Belly Drum",
+          "Facade",
+          "Headbutt"
+        ]
+      },
+      {
+        "species": "Slaking",
+        "level": 31,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": [
+          "Counter",
+          "Yawn",
+          "Facade",
+          "Faint Attack"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Winona1",
+    "name": "Leader Winona",
+    "party": [
+      {
+        "species": "Swablu",
+        "level": 29,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Perish Song",
+          "Mirror Move",
+          "Safeguard",
+          "Aerial Ace"
+        ]
+      },
+      {
+        "species": "Tropius",
+        "level": 29,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Sunny Day",
+          "Aerial Ace",
+          "Solar Beam",
+          "Synthesis"
+        ]
+      },
+      {
+        "species": "Pelipper",
+        "level": 30,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Water Gun",
+          "Supersonic",
+          "Protect",
+          "Aerial Ace"
+        ]
+      },
+      {
+        "species": "Skarmory",
+        "level": 31,
+        "iv": 30,
+        "heldItem": null,
+        "moves": [
+          "Sand Attack",
+          "Fury Attack",
+          "Steel Wing",
+          "Aerial Ace"
+        ]
+      },
+      {
+        "species": "Altaria",
+        "level": 33,
+        "iv": 31,
+        "heldItem": "Oran Berry",
+        "moves": [
+          "Earthquake",
+          "Dragon Breath",
+          "Dragon Dance",
+          "Aerial Ace"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Wallace",
+    "name": "Champion Wallace",
+    "party": [
+      {
+        "species": "Wailord",
+        "level": 57,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Rain Dance",
+          "Water Spout",
+          "Double-Edge",
+          "Blizzard"
+        ]
+      },
+      {
+        "species": "Tentacruel",
+        "level": 55,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Toxic",
+          "Hydro Pump",
+          "Sludge Bomb",
+          "Ice Beam"
+        ]
+      },
+      {
+        "species": "Ludicolo",
+        "level": 56,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Giga Drain",
+          "Surf",
+          "Leech Seed",
+          "Double Team"
+        ]
+      },
+      {
+        "species": "Whiscash",
+        "level": 56,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Earthquake",
+          "Surf",
+          "Amnesia",
+          "Hyper Beam"
+        ]
+      },
+      {
+        "species": "Gyarados",
+        "level": 56,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Dragon Dance",
+          "Earthquake",
+          "Hyper Beam",
+          "Surf"
+        ]
+      },
+      {
+        "species": "Milotic",
+        "level": 58,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": [
+          "Recover",
+          "Surf",
+          "Ice Beam",
+          "Toxic"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sParty_Steven",
+    "name": "Steven Stone",
+    "party": [
+      {
+        "species": "Skarmory",
+        "level": 77,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Toxic",
+          "Aerial Ace",
+          "Spikes",
+          "Steel Wing"
+        ]
+      },
+      {
+        "species": "Claydol",
+        "level": 75,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Earthquake",
+          "Ancient Power",
+          "Reflect",
+          "Light Screen"
+        ]
+      },
+      {
+        "species": "Aggron",
+        "level": 76,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Thunder",
+          "Earthquake",
+          "Solar Beam",
+          "Dragon Claw"
+        ]
+      },
+      {
+        "species": "Cradily",
+        "level": 76,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Giga Drain",
+          "Ancient Power",
+          "Sludge Bomb",
+          "Confuse Ray"
+        ]
+      },
+      {
+        "species": "Armaldo",
+        "level": 76,
+        "iv": 31,
+        "heldItem": null,
+        "moves": [
+          "Water Pulse",
+          "Ancient Power",
+          "Aerial Ace",
+          "Slash"
+        ]
+      },
+      {
+        "species": "Metagross",
+        "level": 78,
+        "iv": 31,
+        "heldItem": "Sitrus Berry",
+        "moves": [
+          "Earthquake",
+          "Psychic",
+          "Meteor Mash",
+          "Shadow Ball"
+        ]
+      }
+    ]
+  }
+]

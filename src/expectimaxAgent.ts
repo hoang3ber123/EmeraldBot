@@ -1,0 +1,1013 @@
+import { Generations, Move, toID } from "@smogon/calc";
+import { BeliefStateTracker } from "./beliefState.js";
+import { TIME_BUDGET_MS } from "./config.js";
+import {
+  calcGen3Damage,
+  calcSpikesDamagePercent,
+  evaluateBoardState,
+  getEffectiveSpeed,
+  isGen3PhysicalType,
+} from "./gen3Evaluator.js";
+import { filterObservation } from "./observationFilter.js";
+import type {
+  BattleObservation,
+  BotAction,
+  MoveSlot,
+  PokemonState,
+  WeatherType,
+} from "./types.js";
+
+const gen3 = Generations.get(3);
+
+const PRIORITY_MOVES: Record<string, number> = {
+  "Fake Out": 1,
+  "Extreme Speed": 1,
+  "Quick Attack": 1,
+  "Mach Punch": 1,
+};
+
+const SETUP_MOVES = new Set([
+  "Dragon Dance",
+  "Swords Dance",
+  "Calm Mind",
+  "Bulk Up",
+  "Curse",
+  "Agility",
+]);
+
+const RECOVERY_MOVES = new Set([
+  "Recover",
+  "Soft-Boiled",
+  "Softboiled",
+  "Milk Drink",
+  "Slack Off",
+  "Synthesis",
+  "Rest",
+]);
+
+const SHEDINJA_SE_TYPES = new Set(["Fire", "Flying", "Rock", "Ghost", "Dark"]);
+const SHEDINJA_STATUS_MOVES = new Set(["Toxic", "Will-O-Wisp", "Sandstorm"]);
+
+interface StatDebuffSpec {
+  stat: "atk" | "def" | "spe";
+  stages: number;
+}
+
+const STAT_DEBUFF_MOVES: Record<string, StatDebuffSpec> = {
+  Growl: { stat: "atk", stages: 1 },
+  Charm: { stat: "atk", stages: 2 },
+  "Feather Dance": { stat: "atk", stages: 2 },
+  Tickle: { stat: "atk", stages: 1 },
+  Leer: { stat: "def", stages: 1 },
+  "Tail Whip": { stat: "def", stages: 1 },
+  Screech: { stat: "def", stages: 2 },
+  "String Shot": { stat: "spe", stages: 1 },
+  "Scary Face": { stat: "spe", stages: 2 },
+  "Cotton Spore": { stat: "spe", stages: 2 },
+};
+
+const ALL_STAT_DROP_IMMUNE_ABILITIES = new Set(["Clear Body", "White Smoke"]);
+
+interface TurnHistoryEntry {
+  turn: number;
+  action: BotAction;
+  activeSpecies: string;
+}
+
+interface ScoredAction {
+  action: BotAction;
+  score: number;
+}
+
+interface OpponentMoveOption {
+  name: string;
+  weight: number;
+}
+
+const MOVE_ACCURACY: Record<string, number> = {
+  "Hydro Pump": 80,
+  Thunder: 70,
+  "Fire Blast": 85,
+  Blizzard: 70,
+  "Rock Slide": 90,
+  "Meteor Mash": 85,
+  "Steel Wing": 90,
+  "Sleep Powder": 75,
+  "Will-O-Wisp": 75,
+  Toxic: 85,
+  Hypnosis: 60,
+  Supersonic: 55,
+  Screech: 85,
+  "Dynamic Punch": 50,
+  "Cross Chop": 80,
+  Megahorn: 85,
+  "Dragon Rush": 75,
+  "Giga Impact": 90,
+  "Hyper Beam": 90,
+};
+
+function getMoveData(moveName: string): { accuracy: number; type: string; category: string } {
+  const m = new Move(gen3, moveName);
+  const acc = MOVE_ACCURACY[moveName] ?? 100;
+  return {
+    accuracy: acc,
+    type: m.type,
+    category: m.category,
+  };
+}
+
+function getEffectiveSpeedWithWeather(mon: PokemonState, weather: WeatherType): number {
+  let speed = getEffectiveSpeed(mon);
+  if (weather === "Rain" && mon.ability === "Swift Swim") {
+    speed *= 2;
+  } else if (weather === "Sun" && mon.ability === "Chlorophyll") {
+    speed *= 2;
+  }
+  return speed;
+}
+
+function getValidMoves(mon: PokemonState): { slot: MoveSlot; index: 0 | 1 | 2 | 3 }[] {
+  const moves = mon.moves ?? [];
+  const valid: { slot: MoveSlot; index: 0 | 1 | 2 | 3 }[] = [];
+  for (let i = 0; i < Math.min(4, moves.length); i++) {
+    const slot = moves[i];
+    if (slot && slot.pp > 0 && !slot.disabled) {
+      valid.push({ slot, index: i as 0 | 1 | 2 | 3 });
+    }
+  }
+  return valid;
+}
+
+function getValidSwitches(
+  obs: BattleObservation
+): { mon: PokemonState; index: 0 | 1 | 2 | 3 | 4 | 5 }[] {
+  const valid: { mon: PokemonState; index: 0 | 1 | 2 | 3 | 4 | 5 }[] = [];
+  for (let i = 0; i < Math.min(6, obs.botSide.party.length); i++) {
+    const mon = obs.botSide.party[i];
+    if (mon && !mon.fainted && !mon.isActive) {
+      valid.push({ mon, index: i as 0 | 1 | 2 | 3 | 4 | 5 });
+    }
+  }
+  return valid;
+}
+
+export class MasterBattleAgent {
+  private beliefTracker: BeliefStateTracker;
+  private history: TurnHistoryEntry[] = [];
+
+  constructor(priorsPath?: string) {
+    this.beliefTracker = new BeliefStateTracker(priorsPath);
+  }
+
+  public getBeliefTracker(): BeliefStateTracker {
+    return this.beliefTracker;
+  }
+
+  public decideAction(
+    rawObs: BattleObservation,
+    options: { deterministic?: boolean } = {}
+  ): BotAction {
+    const startTime = performance.now();
+    const hardCutoffMs = TIME_BUDGET_MS - 8; // ~62ms safety cutoff
+
+    const obs = filterObservation(rawObs, rawObs.mode);
+
+    if (obs.mode === "BLIND" && obs.playerSide.active) {
+      const botSpeed = obs.botSide.active
+        ? getEffectiveSpeedWithWeather(obs.botSide.active, obs.weather)
+        : undefined;
+      this.beliefTracker.updateFromEvents(
+        obs.playerSide.active.species,
+        obs.recentEvents,
+        botSpeed
+      );
+    }
+
+    // Forced switch handling
+    if (obs.forceSwitch) {
+      const switchAction = this.handleForcedSwitch(obs);
+      this.recordHistory(obs.turn, switchAction, obs.botSide.active?.species ?? "");
+      return switchAction;
+    }
+
+    const botActive = obs.botSide.active;
+    const playerActive = obs.playerSide.active;
+
+    if (!botActive || !playerActive) {
+      const fallback: BotAction = { type: "MOVE", moveIndex: 0, moveName: "Struggle" };
+      this.recordHistory(obs.turn, fallback, botActive?.species ?? "");
+      return fallback;
+    }
+
+    const validMoves = getValidMoves(botActive);
+    const validSwitches = getValidSwitches(obs);
+
+    // Tier 1: Deterministic Kill & Speed Check
+    const tier1Action = this.checkTier1Kill(obs, botActive, playerActive, validMoves);
+    if (tier1Action) {
+      this.recordHistory(obs.turn, tier1Action, botActive.species);
+      return tier1Action;
+    }
+
+    // Tier 2: Anti-Cheese (Shedinja), Setup & Recovery
+    const tier2Action = this.checkTier2Tactics(
+      obs,
+      botActive,
+      playerActive,
+      validMoves,
+      validSwitches
+    );
+    if (tier2Action) {
+      this.recordHistory(obs.turn, tier2Action, botActive.species);
+      return tier2Action;
+    }
+
+    // Tier 3 & 4: Bounded Expectimax with Iterative Deepening + Anti-Switch-Loop + Mixed Strategy
+    const scoredActions = this.runBoundedExpectimax(
+      obs,
+      botActive,
+      playerActive,
+      validMoves,
+      validSwitches,
+      startTime,
+      hardCutoffMs
+    );
+
+    const chosen = this.selectWithTier4(scoredActions, options.deterministic ?? false);
+    this.recordHistory(obs.turn, chosen, botActive.species);
+    return chosen;
+  }
+
+  private recordHistory(turn: number, action: BotAction, activeSpecies: string): void {
+    this.history.push({ turn, action, activeSpecies });
+    if (this.history.length > 3) {
+      this.history.shift();
+    }
+  }
+
+  private handleForcedSwitch(obs: BattleObservation): BotAction {
+    const validSwitches = getValidSwitches(obs);
+    if (validSwitches.length === 0) {
+      return { type: "SWITCH", partyIndex: 0, species: obs.botSide.party[0]?.species ?? "Unknown" };
+    }
+
+    const playerActive = obs.playerSide.active;
+    let bestSwitch = validSwitches[0];
+    let bestScore = -Infinity;
+
+    for (const sw of validSwitches) {
+      const spikesDmg = calcSpikesDamagePercent(sw.mon, obs.botSide.spikesLayers);
+      const hpAfterSpikes = sw.mon.hpPercent - spikesDmg;
+
+      let score = hpAfterSpikes;
+      if (hpAfterSpikes <= 0) {
+        score -= 1000; // Avoid dying immediately to Spikes unless no other choice
+      }
+
+      if (playerActive && !playerActive.fainted) {
+        const oppThreat = this.getMaxOpponentDamagePercent(
+          playerActive,
+          sw.mon,
+          obs.weather
+        );
+        score -= oppThreat * 0.8;
+
+        const botMoves = getValidMoves(sw.mon);
+        let bestOffense = 0;
+        for (const m of botMoves) {
+          const dmg = calcGen3Damage(sw.mon, playerActive, m.slot.name, {
+            weather: obs.weather,
+          });
+          if (dmg.maxPercent > bestOffense) bestOffense = dmg.maxPercent;
+        }
+        score += bestOffense * 0.5;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestSwitch = sw;
+      }
+    }
+
+    return {
+      type: "SWITCH",
+      partyIndex: bestSwitch.index,
+      species: bestSwitch.mon.species,
+    };
+  }
+
+  private checkTier1Kill(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    validMoves: { slot: MoveSlot; index: 0 | 1 | 2 | 3 }[]
+  ): BotAction | null {
+    const botSpeed = getEffectiveSpeedWithWeather(botActive, obs.weather);
+    const playerSpeed = getEffectiveSpeedWithWeather(playerActive, obs.weather);
+
+    let bestKillMove: { slot: MoveSlot; index: 0 | 1 | 2 | 3; accuracy: number } | null = null;
+
+    for (const m of validMoves) {
+      if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+      const priority = PRIORITY_MOVES[m.slot.name] ?? 0;
+      const movesFirst = priority > 0 || botSpeed > playerSpeed;
+      if (!movesFirst) continue;
+
+      const dmg = calcGen3Damage(botActive, playerActive, m.slot.name, {
+        weather: obs.weather,
+        isReflect: obs.playerSide.reflectTurns > 0,
+        isLightScreen: obs.playerSide.lightScreenTurns > 0,
+      });
+
+      if (dmg.guaranteedKO) {
+        const { accuracy } = getMoveData(m.slot.name);
+        if (!bestKillMove || accuracy > bestKillMove.accuracy) {
+          bestKillMove = { ...m, accuracy };
+        }
+      }
+    }
+
+    if (bestKillMove) {
+      return {
+        type: "MOVE",
+        moveIndex: bestKillMove.index,
+        moveName: bestKillMove.slot.name,
+      };
+    }
+
+    return null;
+  }
+
+  private checkTier2Tactics(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    validMoves: { slot: MoveSlot; index: 0 | 1 | 2 | 3 }[],
+    validSwitches: { mon: PokemonState; index: 0 | 1 | 2 | 3 | 4 | 5 }[]
+  ): BotAction | null {
+    // Anti-Cheese: Shedinja / Wonder Guard
+    if (playerActive.species === "Shedinja" || playerActive.ability === "Wonder Guard") {
+      for (const m of validMoves) {
+        const moveInfo = getMoveData(m.slot.name);
+        if (
+          SHEDINJA_SE_TYPES.has(moveInfo.type) && moveInfo.category !== "Status"
+        ) {
+          return { type: "MOVE", moveIndex: m.index, moveName: m.slot.name };
+        }
+        if (SHEDINJA_STATUS_MOVES.has(m.slot.name)) {
+          return { type: "MOVE", moveIndex: m.index, moveName: m.slot.name };
+        }
+      }
+
+      // No move on active Pokemon can hit Shedinja -> switch to one that can
+      for (const sw of validSwitches) {
+        const spikesDmg = calcSpikesDamagePercent(sw.mon, obs.botSide.spikesLayers);
+        if (sw.mon.hpPercent - spikesDmg <= 0) continue;
+        for (const m of getValidMoves(sw.mon)) {
+          const info = getMoveData(m.slot.name);
+          if (
+            (SHEDINJA_SE_TYPES.has(info.type) && info.category !== "Status") ||
+            SHEDINJA_STATUS_MOVES.has(m.slot.name)
+          ) {
+            return { type: "SWITCH", partyIndex: sw.index, species: sw.mon.species };
+          }
+        }
+      }
+    }
+
+    const oppMaxDmg = this.getMaxOpponentDamagePercent(
+      playerActive,
+      botActive,
+      obs.weather
+    );
+
+    // Recovery check with Anti-Recovery-Loop
+    if (botActive.hpPercent < 55) {
+      const recoveryMove = validMoves.find((m) => RECOVERY_MOVES.has(m.slot.name));
+      if (recoveryMove) {
+        const botSpeed = getEffectiveSpeedWithWeather(botActive, obs.weather);
+        const playerSpeed = getEffectiveSpeedWithWeather(playerActive, obs.weather);
+        const survivesBeforeHeal =
+          botSpeed > playerSpeed || oppMaxDmg < botActive.hpPercent;
+        const isStallingWithPassive =
+          playerActive.status === "tox" ||
+          playerActive.status === "psn" ||
+          obs.weather === "Sand";
+
+        const isUsefulHeal = oppMaxDmg < 50 || isStallingWithPassive;
+        if (survivesBeforeHeal && isUsefulHeal) {
+          return {
+            type: "MOVE",
+            moveIndex: recoveryMove.index,
+            moveName: recoveryMove.slot.name,
+          };
+        }
+      }
+    }
+
+    // Setup check
+    if (botActive.hpPercent >= 45 && oppMaxDmg < botActive.hpPercent) {
+      const setupMove = validMoves.find((m) => SETUP_MOVES.has(m.slot.name));
+      if (setupMove) {
+        const botSpeed = getEffectiveSpeedWithWeather(botActive, obs.weather);
+        const playerSpeed = getEffectiveSpeedWithWeather(playerActive, obs.weather);
+        const boostsSpeed =
+          setupMove.slot.name === "Dragon Dance" || setupMove.slot.name === "Agility";
+        const boostsOffense =
+          setupMove.slot.name === "Swords Dance" ||
+          setupMove.slot.name === "Calm Mind" ||
+          setupMove.slot.name === "Bulk Up" ||
+          setupMove.slot.name === "Curse" ||
+          setupMove.slot.name === "Dragon Dance";
+
+        const flipsSpeed = boostsSpeed && botSpeed <= playerSpeed && botSpeed * 1.5 > playerSpeed;
+
+        let turns2HKOToOHKO = false;
+        if (boostsOffense) {
+          for (const m of validMoves) {
+            if (SETUP_MOVES.has(m.slot.name)) continue;
+            const dmg = calcGen3Damage(botActive, playerActive, m.slot.name, {
+              weather: obs.weather,
+            });
+            if (dmg.minPercent < playerActive.hpPercent && dmg.minPercent * 1.5 >= playerActive.hpPercent) {
+              turns2HKOToOHKO = true;
+              break;
+            }
+          }
+        }
+
+        if (flipsSpeed || turns2HKOToOHKO) {
+          return {
+            type: "MOVE",
+            moveIndex: setupMove.index,
+            moveName: setupMove.slot.name,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private getOpponentMoveOptions(
+    obs: BattleObservation,
+    playerActive: PokemonState
+  ): OpponentMoveOption[] {
+    if (obs.mode === "OPEN" && playerActive.moves && playerActive.moves.length > 0) {
+      const valid = playerActive.moves.filter((m) => m.pp > 0 && !m.disabled);
+      const weight = valid.length > 0 ? 1 / valid.length : 1;
+      return valid.map((m) => ({ name: m.name, weight }));
+    }
+
+    const belief = this.beliefTracker.initPokemon(playerActive.species);
+    if (belief.knownMoves.length > 0) {
+      const weight = 1 / belief.knownMoves.length;
+      return belief.knownMoves.map((name) => ({ name, weight }));
+    }
+
+    if (belief.hypotheses.length > 0) {
+      const moveWeights = new Map<string, number>();
+      for (const hyp of belief.hypotheses) {
+        for (const m of hyp.moves) {
+          moveWeights.set(m, (moveWeights.get(m) ?? 0) + hyp.weight / hyp.moves.length);
+        }
+      }
+      return Array.from(moveWeights.entries())
+        .slice(0, 4)
+        .map(([name, weight]) => ({ name, weight }));
+    }
+
+    return [{ name: "Tackle", weight: 1 }];
+  }
+
+  private getMaxOpponentDamagePercent(
+    attacker: PokemonState,
+    defender: PokemonState,
+    weather: WeatherType
+  ): number {
+    let maxDmg = 0;
+    const explicitMoves = (attacker.moves ?? [])
+      .filter((m) => m.pp > 0 && !m.disabled)
+      .map((m) => m.name);
+
+    let moveNames: string[] = explicitMoves;
+    if (moveNames.length === 0) {
+      const belief = this.beliefTracker.initPokemon(attacker.species);
+      if (belief.knownMoves.length > 0) {
+        moveNames = belief.knownMoves;
+      } else if (belief.hypotheses.length > 0) {
+        moveNames = Array.from(
+          new Set(belief.hypotheses.flatMap((h) => h.moves))
+        ).slice(0, 4);
+      }
+    }
+
+    for (const moveName of moveNames) {
+      const dmg = calcGen3Damage(attacker, defender, moveName, { weather });
+      if (dmg.maxPercent > maxDmg) maxDmg = dmg.maxPercent;
+    }
+    return maxDmg;
+  }
+
+  private runBoundedExpectimax(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    validMoves: { slot: MoveSlot; index: 0 | 1 | 2 | 3 }[],
+    validSwitches: { mon: PokemonState; index: 0 | 1 | 2 | 3 | 4 | 5 }[],
+    startTime: number,
+    hardCutoffMs: number
+  ): ScoredAction[] {
+    const oppMoves = this.getOpponentMoveOptions(obs, playerActive);
+    const botAliveCount = obs.botSide.party.filter((p) => !p.fainted && p.hpPercent > 0).length;
+
+    let botBestNonKODmg = 0;
+    for (const m of validMoves) {
+      if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+      const d = calcGen3Damage(botActive, playerActive, m.slot.name, {
+        weather: obs.weather,
+        isReflect: obs.playerSide.reflectTurns > 0,
+        isLightScreen: obs.playerSide.lightScreenTurns > 0,
+      });
+      const avg = (d.minPercent + d.maxPercent) / 2;
+      if (avg > botBestNonKODmg) botBestNonKODmg = avg;
+    }
+    const benchEntry =
+      botAliveCount >= 2
+        ? this.evaluateBenchCleanEntry(obs, playerActive)
+        : { bestBench: null as PokemonState | null, oppBestOnBench: 0, benchWins1v1: false };
+
+    const candidateActions: BotAction[] = [
+      ...validMoves.map((m) => ({
+        type: "MOVE" as const,
+        moveIndex: m.index,
+        moveName: m.slot.name,
+      })),
+      ...validSwitches.map((sw) => ({
+        type: "SWITCH" as const,
+        partyIndex: sw.index,
+        species: sw.mon.species,
+      })),
+    ];
+
+    if (candidateActions.length === 0) {
+      return [{ action: { type: "MOVE", moveIndex: 0, moveName: "Struggle" }, score: 0 }];
+    }
+
+    let scored: ScoredAction[] = candidateActions.map((action) => ({
+      action,
+      score: 0,
+    }));
+
+    // Iterative Deepening: depth 1 -> 2 -> 3
+    for (let depth = 1; depth <= 3; depth++) {
+      if (performance.now() - startTime >= hardCutoffMs) {
+        break;
+      }
+
+      const nextScored: ScoredAction[] = [];
+      for (const item of scored) {
+        if (performance.now() - startTime >= hardCutoffMs) {
+          return scored.sort((a, b) => b.score - a.score);
+        }
+
+        const score = this.evaluateAction(
+          obs,
+          botActive,
+          playerActive,
+          item.action,
+          oppMoves,
+          depth,
+          botBestNonKODmg,
+          benchEntry
+        );
+        nextScored.push({ action: item.action, score });
+      }
+
+      scored = nextScored.sort((a, b) => b.score - a.score);
+      // Prune weak branches at deeper plies
+      if (depth === 1 && scored.length > 4) {
+        scored = scored.slice(0, 4);
+      }
+    }
+
+    return scored.sort((a, b) => b.score - a.score);
+  }
+
+  private evaluateAction(
+    obs: BattleObservation,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    action: BotAction,
+    oppMoves: OpponentMoveOption[],
+    depth: number,
+    botBestNonKODmg: number,
+    benchEntry: { bestBench: PokemonState | null; oppBestOnBench: number; benchWins1v1: boolean }
+  ): number {
+    let expectedScore = 0;
+
+    if (action.type === "SWITCH") {
+      const targetMon = obs.botSide.party[action.partyIndex];
+      if (!targetMon) return -9999;
+
+      const spikesDmg = calcSpikesDamagePercent(targetMon, obs.botSide.spikesLayers);
+      const hpAfterSpikes = targetMon.hpPercent - spikesDmg;
+      if (hpAfterSpikes <= 0) {
+        return -300;
+      }
+
+      const oppBestDmgOnBot = this.getMaxOpponentDamagePercent(
+        playerActive,
+        botActive,
+        obs.weather
+      );
+      let botBestDmgOnOpp = 0;
+      for (const m of getValidMoves(botActive)) {
+        if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+        const d = calcGen3Damage(botActive, playerActive, m.slot.name, {
+          weather: obs.weather,
+        });
+        if (d.maxPercent > botBestDmgOnOpp) botBestDmgOnOpp = d.maxPercent;
+      }
+
+      let targetBestDmgOnOpp = 0;
+      for (const m of getValidMoves(targetMon)) {
+        if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+        const d = calcGen3Damage(targetMon, playerActive, m.slot.name, {
+          weather: obs.weather,
+        });
+        if (d.maxPercent > targetBestDmgOnOpp) targetBestDmgOnOpp = d.maxPercent;
+      }
+
+      for (const oppMove of oppMoves) {
+        const oppDmg = calcGen3Damage(playerActive, targetMon, oppMove.name, {
+          weather: obs.weather,
+        });
+        const myHpLost = oppDmg.maxPercent + spikesDmg;
+        const remainingHp = Math.max(0, targetMon.hpPercent - myHpLost);
+        if (remainingHp <= 0) {
+          expectedScore += oppMove.weight * -300;
+          continue;
+        }
+
+        const isBotDisadvantaged =
+          (oppBestDmgOnBot >= 45 || botBestDmgOnOpp < 20) &&
+          !(playerActive.hpPercent <= 40 && botBestNonKODmg >= playerActive.hpPercent);
+        const targetFlipsMatchup =
+          myHpLost < 25 && remainingHp > 30 && targetBestDmgOnOpp >= 35;
+        const avoidSacrificeSwitch = botActive.hpPercent < 25 && myHpLost >= 20;
+        const matchupGain =
+          isBotDisadvantaged && targetFlipsMatchup && !avoidSacrificeSwitch ? 45 : 0;
+
+        expectedScore += oppMove.weight * (matchupGain - myHpLost - 12);
+      }
+
+      if (this.isSwitchLoop(targetMon.species, botActive.species)) {
+        expectedScore -= 80;
+      }
+
+      return expectedScore - depth * 0.1;
+    }
+
+    // MOVE action (Delta-HP with Speed order & average damage)
+    const botDmg = calcGen3Damage(botActive, playerActive, action.moveName, {
+      weather: obs.weather,
+      isReflect: obs.playerSide.reflectTurns > 0,
+      isLightScreen: obs.playerSide.lightScreenTurns > 0,
+    });
+    const botAvgDmg = (botDmg.minPercent + botDmg.maxPercent) / 2;
+
+    const botAliveCount = obs.botSide.party.filter((p) => !p.fainted && p.hpPercent > 0).length;
+    const playerAliveCount = obs.playerSide.party.filter(
+      (p) => !p.fainted && p.hpPercent > 0
+    ).length;
+    const isEndgameSelfKO = botAliveCount >= 2 && playerAliveCount === 1;
+
+    const isSelfKO = action.moveName === "Explosion" || action.moveName === "Self-Destruct";
+    const oppHasBoosts =
+      playerActive.boosts.atk > 0 ||
+      playerActive.boosts.spa > 0 ||
+      playerActive.boosts.spe > 0;
+    if (isSelfKO && botActive.hpPercent > 35 && !oppHasBoosts && !isEndgameSelfKO) {
+      return -250;
+    }
+
+    const botSpeed = getEffectiveSpeedWithWeather(botActive, obs.weather);
+    const playerSpeed = getEffectiveSpeedWithWeather(playerActive, obs.weather);
+    const botPriority = PRIORITY_MOVES[action.moveName] ?? 0;
+    const botHas2HKO = botBestNonKODmg >= playerActive.hpPercent / 2;
+    const botMoveInfo = getMoveData(action.moveName);
+    const botAcc = (botMoveInfo.accuracy ?? 100) / 100;
+    const botIsPhysical = botMoveInfo.category !== "Status" && isGen3PhysicalType(botMoveInfo.type);
+    const oppStatusNone = !playerActive.status || playerActive.status === "none";
+    const lastAction = this.history.length > 0 ? this.history[this.history.length - 1].action : null;
+    const lastTurnUsedYawnOnSame =
+      lastAction !== null && lastAction.type === "MOVE" && lastAction.moveName === "Yawn";
+
+    for (const oppMove of oppMoves) {
+      const oppDmg = calcGen3Damage(playerActive, botActive, oppMove.name, {
+        weather: obs.weather,
+      });
+      let oppAvgDmg = (oppDmg.minPercent + oppDmg.maxPercent) / 2;
+      let oppPriority = PRIORITY_MOVES[oppMove.name] ?? 0;
+
+      // Gen 3 Counter / Mirror Coat retaliation modeling (does not trigger while asleep/frozen; Ghost immune to Counter, Dark immune to Mirror Coat)
+      const oppCanRetaliate = playerActive.status !== "slp" && playerActive.status !== "frz";
+      if (oppCanRetaliate && oppMove.name === "Counter" && !botActive.types.includes("Ghost")) {
+        oppPriority = -5;
+        if (!isSelfKO && botIsPhysical && botAvgDmg >= 28) {
+          oppAvgDmg = Math.min(100, botAvgDmg * 2);
+        }
+      } else if (oppCanRetaliate && oppMove.name === "Mirror Coat" && !botActive.types.includes("Dark")) {
+        oppPriority = -5;
+        if (!isSelfKO && !botIsPhysical && botAvgDmg >= 28) {
+          oppAvgDmg = Math.min(100, botAvgDmg * 2);
+        }
+      }
+
+      const botMovesFirst =
+        botPriority !== oppPriority ? botPriority > oppPriority : botSpeed >= playerSpeed;
+
+      let playerHpAfter = playerActive.hpPercent;
+      let botHpAfter = botActive.hpPercent;
+      let botExecutedMove = true;
+
+      if (botMovesFirst) {
+        playerHpAfter = Math.max(0, playerActive.hpPercent - botAvgDmg);
+        if (isSelfKO) {
+          botHpAfter = 0;
+        } else if (playerHpAfter <= 0) {
+          botHpAfter = botActive.hpPercent;
+        } else {
+          botHpAfter = Math.max(0, botActive.hpPercent - oppAvgDmg);
+        }
+      } else {
+        const botHpAfterOpp = Math.max(0, botActive.hpPercent - oppAvgDmg);
+        if (botHpAfterOpp <= 0) {
+          botExecutedMove = false;
+          botHpAfter = 0;
+          playerHpAfter = playerActive.hpPercent;
+        } else {
+          playerHpAfter = Math.max(0, playerActive.hpPercent - botAvgDmg);
+          botHpAfter = isSelfKO ? 0 : botHpAfterOpp;
+        }
+      }
+
+      const oppHpLost = (playerActive.hpPercent - playerHpAfter) * botAcc;
+      const myHpLost = botActive.hpPercent - botHpAfter;
+      const koBonus = (playerHpAfter <= 0 ? 120 : 0) * botAcc;
+      const endgameSelfKOBonus = (isSelfKO && playerHpAfter <= 0 && isEndgameSelfKO ? 200 : 0) * botAcc;
+      const faintPenalty = botHpAfter <= 0 ? Math.round(botActive.hpPercent * 0.65) : 0;
+
+      let utilityBonus = 0;
+      if (botExecutedMove && botDmg.maxPercent === 0) {
+        const isConfusionOrStatus =
+          action.moveName === "Supersonic" ||
+          action.moveName === "Swagger" ||
+          action.moveName === "Confuse Ray" ||
+          action.moveName === "Thunder Wave" ||
+          action.moveName === "Toxic" ||
+          action.moveName === "Poison Powder" ||
+          action.moveName === "Will-O-Wisp" ||
+          action.moveName === "Sleep Powder" ||
+          action.moveName === "Spore" ||
+          action.moveName === "Hypnosis" ||
+          action.moveName === "Stun Spore" ||
+          action.moveName === "Yawn";
+        const isStatDebuff = STAT_DEBUFF_MOVES[action.moveName] !== undefined;
+
+        if (botHas2HKO && (isConfusionOrStatus || isStatDebuff)) {
+          utilityBonus = -20;
+        } else if (isStatDebuff) {
+          utilityBonus = this.scoreDebuffMove(
+            action.moveName,
+            botActive,
+            playerActive,
+            oppMoves,
+            botBestNonKODmg,
+            botSpeed,
+            playerSpeed,
+            benchEntry.bestBench,
+            benchEntry.oppBestOnBench,
+            botAliveCount,
+            obs.weather
+          );
+        } else if (
+          action.moveName === "Spikes" &&
+          obs.playerSide.spikesLayers < 3 &&
+          playerAliveCount >= 3
+        ) {
+          utilityBonus = 25;
+        } else if (oppStatusNone && !botHas2HKO) {
+          const oppTypes = playerActive.types;
+          const oppAbility = playerActive.ability;
+          if (
+            (action.moveName === "Toxic" || action.moveName === "Poison Powder") &&
+            !oppTypes.includes("Steel") &&
+            !oppTypes.includes("Poison") &&
+            oppAbility !== "Immunity"
+          ) {
+            utilityBonus = 30 * botAcc;
+          } else if (
+            action.moveName === "Thunder Wave" &&
+            !oppTypes.includes("Ground") &&
+            oppAbility !== "Limber" &&
+            oppAbility !== "Volt Absorb"
+          ) {
+            utilityBonus = 30;
+          } else if (
+            action.moveName === "Will-O-Wisp" &&
+            !oppTypes.includes("Fire") &&
+            oppAbility !== "Water Veil"
+          ) {
+            utilityBonus = 30 * botAcc;
+          } else if (action.moveName === "Yawn" && !lastTurnUsedYawnOnSame) {
+            utilityBonus = 38;
+          } else if (
+            action.moveName === "Sleep Powder" ||
+            action.moveName === "Spore" ||
+            action.moveName === "Hypnosis" ||
+            action.moveName === "Stun Spore"
+          ) {
+            utilityBonus = 30 * botAcc;
+          }
+        }
+      }
+
+      // If slower and predicted KO'd before moving, preserve attack tie-breaker in case opp misses or uses utility
+      const desperationTieBreaker = !botExecutedMove && botAvgDmg > 0 ? botAvgDmg * botAcc * 0.05 : 0;
+
+      // Sac-for-Momentum: fainting after chipping/debuffing grants a healthy bench cleaner a free switch-in
+      let sacMomentumBonus = 0;
+      if (
+        !isSelfKO &&
+        botHpAfter <= 0 &&
+        playerHpAfter > 0 &&
+        botExecutedMove &&
+        botAliveCount >= 2 &&
+        benchEntry.benchWins1v1 &&
+        benchEntry.oppBestOnBench >= 20 &&
+        (botActive.hpPercent <= 35 || utilityBonus > 0)
+      ) {
+        sacMomentumBonus = Math.min(18, Math.round(benchEntry.oppBestOnBench * 0.35));
+      }
+
+      const score =
+        oppHpLost * 1.2 -
+        myHpLost * 1.0 +
+        koBonus +
+        endgameSelfKOBonus +
+        utilityBonus +
+        sacMomentumBonus +
+        desperationTieBreaker -
+        faintPenalty;
+      expectedScore += oppMove.weight * score;
+    }
+
+    return expectedScore;
+  }
+
+  private evaluateBenchCleanEntry(
+    obs: BattleObservation,
+    playerActive: PokemonState
+  ): { bestBench: PokemonState | null; oppBestOnBench: number; benchWins1v1: boolean } {
+    let bestBench: PokemonState | null = null;
+    let bestValue = -Infinity;
+    let bestOppThreat = 0;
+    let bestWins = false;
+
+    for (const sw of getValidSwitches(obs)) {
+      const spikesDmg = calcSpikesDamagePercent(sw.mon, obs.botSide.spikesLayers);
+      const hpAfterSpikes = sw.mon.hpPercent - spikesDmg;
+      if (hpAfterSpikes <= 20) continue;
+
+      const oppThreat = this.getMaxOpponentDamagePercent(playerActive, sw.mon, obs.weather);
+      let offense = 0;
+      for (const m of getValidMoves(sw.mon)) {
+        if (m.slot.name === "Explosion" || m.slot.name === "Self-Destruct") continue;
+        const d = calcGen3Damage(sw.mon, playerActive, m.slot.name, { weather: obs.weather });
+        const avg = (d.minPercent + d.maxPercent) / 2;
+        if (avg > offense) offense = avg;
+      }
+
+      const val = hpAfterSpikes + offense * 1.2 - oppThreat * 0.8;
+      if (val > bestValue) {
+        bestValue = val;
+        bestBench = sw.mon;
+        bestOppThreat = oppThreat;
+        bestWins = offense >= 28 && hpAfterSpikes > oppThreat;
+      }
+    }
+
+    return {
+      bestBench,
+      oppBestOnBench: bestOppThreat,
+      benchWins1v1: bestWins,
+    };
+  }
+
+  private scoreDebuffMove(
+    moveName: string,
+    botActive: PokemonState,
+    playerActive: PokemonState,
+    oppMoves: OpponentMoveOption[],
+    botBestNonKODmg: number,
+    botSpeed: number,
+    playerSpeed: number,
+    bestBench: PokemonState | null,
+    oppBestOnBench: number,
+    botAliveCount: number,
+    weather: WeatherType
+  ): number {
+    const spec = STAT_DEBUFF_MOVES[moveName];
+    if (!spec) return 0;
+
+    // Only debuff when opponent is healthy enough and bot cannot already 2HKO / chunk cleanly
+    if (playerActive.hpPercent < 50 || botBestNonKODmg >= 35) {
+      return 0;
+    }
+
+    // Do not waste final HP of the last Pokémon clicking debuffs while taking heavy damage
+    const oppThreatActive = this.getMaxOpponentDamagePercent(playerActive, botActive, weather);
+    if (botAliveCount <= 1 && oppThreatActive >= 35) {
+      return 0;
+    }
+
+    if (playerActive.ability && ALL_STAT_DROP_IMMUNE_ABILITIES.has(playerActive.ability)) {
+      return 0;
+    }
+
+    if (spec.stat === "atk") {
+      if (playerActive.ability === "Hyper Cutter" || playerActive.boosts.atk <= -2) {
+        return 0;
+      }
+      const physicalOppMoves = oppMoves.filter((om) => {
+        const info = getMoveData(om.name);
+        return info.category !== "Status" && isGen3PhysicalType(info.type);
+      });
+      if (physicalOppMoves.length === 0) return 0;
+
+      let maxPhysThreat = 0;
+      for (const om of physicalOppMoves) {
+        const dmgActive = calcGen3Damage(playerActive, botActive, om.name, { weather });
+        if (dmgActive.maxPercent > maxPhysThreat) maxPhysThreat = dmgActive.maxPercent;
+        if (bestBench) {
+          const dmgBench = calcGen3Damage(playerActive, bestBench, om.name, { weather });
+          if (dmgBench.maxPercent > maxPhysThreat) maxPhysThreat = dmgBench.maxPercent;
+        }
+      }
+      if (maxPhysThreat < 25) return 0;
+
+      const base = spec.stages >= 2 ? 42 : 34;
+      return playerActive.boosts.atk === 0 ? base : base - 8;
+    }
+
+    if (spec.stat === "spe") {
+      if (playerActive.boosts.spe <= -2) return 0;
+      const benchSpeed = bestBench ? getEffectiveSpeedWithWeather(bestBench, weather) : 0;
+      const helpsActive = playerSpeed >= botSpeed && playerSpeed * 0.5 < botSpeed;
+      const helpsBench = bestBench !== null && playerSpeed >= benchSpeed && playerSpeed * 0.5 < benchSpeed;
+      if (!helpsActive && !helpsBench) return 0;
+      return spec.stages >= 2 ? 32 : 22;
+    }
+
+    // Defense drop ("def") - Hyper Cutter does NOT block Def drops
+    if (playerActive.boosts.def <= -2) return 0;
+    if (botAliveCount <= 1 && oppThreatActive >= 30) return 0;
+    const hasPhysicalAttack = (mList: MoveSlot[]) =>
+      mList.some((m) => {
+        if (m.pp <= 0 || m.disabled) return false;
+        const info = getMoveData(m.name);
+        return info.category !== "Status" && isGen3PhysicalType(info.type);
+      });
+    const activeCanExploit = hasPhysicalAttack(botActive.moves ?? []);
+    const benchCanExploit = bestBench ? hasPhysicalAttack(bestBench.moves ?? []) : false;
+    if (!activeCanExploit && !benchCanExploit) return 0;
+
+    return spec.stages >= 2 ? 28 : 18;
+  }
+
+  private isSwitchLoop(targetSpecies: string, currentSpecies: string): boolean {
+    if (this.history.length < 2) return false;
+    const recentSwitches = this.history.filter((h) => h.action.type === "SWITCH");
+    return recentSwitches.some(
+      (h) => h.activeSpecies === targetSpecies && h.action.type === "SWITCH" && h.action.species === currentSpecies
+    );
+  }
+
+  private selectWithTier4(scored: ScoredAction[], deterministic: boolean): BotAction {
+    if (scored.length === 0) {
+      return { type: "MOVE", moveIndex: 0, moveName: "Struggle" };
+    }
+    if (deterministic || scored.length === 1) {
+      return scored[0].action;
+    }
+
+    const best = scored[0];
+    const second = scored[1];
+    if (Math.abs(best.score - second.score) <= 5) {
+      return Math.random() < 0.75 ? best.action : second.action;
+    }
+    return best.action;
+  }
+}

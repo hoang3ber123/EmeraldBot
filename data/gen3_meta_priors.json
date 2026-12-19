@@ -1,0 +1,275 @@
+[
+  {
+    "species": "Swampert",
+    "sets": [
+      {
+        "name": "MixPert",
+        "ability": "Torrent",
+        "item": "Leftovers",
+        "nature": "Relaxed",
+        "evs": { "hp": 252, "atk": 0, "def": 216, "spa": 40, "spd": 0, "spe": 0 },
+        "moves": ["Earthquake", "Ice Beam", "Hydro Pump", "Protect"],
+        "weight": 0.7
+      },
+      {
+        "name": "CursePert",
+        "ability": "Torrent",
+        "item": "Leftovers",
+        "nature": "Careful",
+        "evs": { "hp": 252, "atk": 4, "def": 0, "spa": 0, "spd": 252, "spe": 0 },
+        "moves": ["Curse", "Earthquake", "Rock Slide", "Rest"],
+        "weight": 0.3
+      }
+    ]
+  },
+  {
+    "species": "Metagross",
+    "sets": [
+      {
+        "name": "Choice Band",
+        "ability": "Clear Body",
+        "item": "Choice Band",
+        "nature": "Adamant",
+        "evs": { "hp": 252, "atk": 252, "def": 0, "spa": 0, "spd": 0, "spe": 4 },
+        "moves": ["Meteor Mash", "Earthquake", "Explosion", "Rock Slide"],
+        "weight": 0.65
+      },
+      {
+        "name": "Agility",
+        "ability": "Clear Body",
+        "item": "Leftovers",
+        "nature": "Adamant",
+        "evs": { "hp": 120, "atk": 252, "def": 0, "spa": 0, "spd": 0, "spe": 136 },
+        "moves": ["Agility", "Meteor Mash", "Earthquake", "Explosion"],
+        "weight": 0.35
+      }
+    ]
+  },
+  {
+    "species": "Salamence",
+    "sets": [
+      {
+        "name": "Dragon Dance",
+        "ability": "Intimidate",
+        "item": "Leftovers",
+        "nature": "Adamant",
+        "evs": { "hp": 116, "atk": 252, "def": 0, "spa": 0, "spd": 0, "spe": 140 },
+        "moves": ["Dragon Dance", "Hidden Power Flying", "Earthquake", "Rock Slide"],
+        "weight": 0.6
+      },
+      {
+        "name": "Mixed",
+        "ability": "Intimidate",
+        "item": "Leftovers",
+        "nature": "Rash",
+        "evs": { "hp": 0, "atk": 4, "def": 0, "spa": 252, "spd": 0, "spe": 252 },
+        "moves": ["Dragon Claw", "Fire Blast", "Hydro Pump", "Brick Break"],
+        "weight": 0.4
+      }
+    ]
+  },
+  {
+    "species": "Blaziken",
+    "sets": [
+      {
+        "name": "Mixed Sweeper",
+        "ability": "Blaze",
+        "item": "Leftovers",
+        "nature": "Mild",
+        "evs": { "hp": 0, "atk": 168, "def": 0, "spa": 252, "spd": 0, "spe": 88 },
+        "moves": ["Fire Blast", "Sky Uppercut", "Thunder Punch", "Hidden Power Ice"],
+        "weight": 0.7
+      },
+      {
+        "name": "Swords Dance",
+        "ability": "Blaze",
+        "item": "Salac Berry",
+        "nature": "Jolly",
+        "evs": { "hp": 0, "atk": 252, "def": 0, "spa": 0, "spd": 4, "spe": 252 },
+        "moves": ["Swords Dance", "Reversal", "Endure", "Fire Blast"],
+        "weight": 0.3
+      }
+    ]
+  },
+  {
+    "species": "Sceptile",
+    "sets": [
+      {
+        "name": "SubSeed",
+        "ability": "Overgrow",
+        "item": "Leftovers",
+        "nature": "Timid",
+        "evs": { "hp": 4, "atk": 0, "def": 0, "spa": 252, "spd": 0, "spe": 252 },
+        "moves": ["Leaf Blade", "Leech Seed", "Substitute", "Hidden Power Fire"],
+        "weight": 0.75
+      },
+      {
+        "name": "Special Attacker",
+        "ability": "Overgrow",
+        "item": "Petaya Berry",
+        "nature": "Timid",
+        "evs": { "hp": 0, "atk": 0, "def": 0, "spa": 252, "spd": 4, "spe": 252 },
+        "moves": ["Leaf Blade", "Thunder Punch", "Dragon Claw", "Substitute"],
+        "weight": 0.25
+      }
+    ]
+  },
+  {
+    "species": "Gardevoir",
+    "sets": [
+      {
+        "name": "Calm Mind",
+        "ability": "Trace",
+        "item": "Leftovers",
+        "nature": "Modest",
+        "evs": { "hp": 168, "atk": 0, "def": 0, "spa": 252, "spd": 0, "spe": 88 },
+        "moves": ["Calm Mind", "Psychic", "Thunderbolt", "Will-O-Wisp"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Breloom",
+    "sets": [
+      {
+        "name": "Spore Punch",
+        "ability": "Effect Spore",
+        "item": "Leftovers",
+        "nature": "Adamant",
+        "evs": { "hp": 4, "atk": 252, "def": 0, "spa": 0, "spd": 0, "spe": 252 },
+        "moves": ["Spore", "Focus Punch", "Mach Punch", "Hidden Power Ghost"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Flygon",
+    "sets": [
+      {
+        "name": "Choice Band",
+        "ability": "Levitate",
+        "item": "Choice Band",
+        "nature": "Adamant",
+        "evs": { "hp": 4, "atk": 252, "def": 0, "spa": 0, "spd": 0, "spe": 252 },
+        "moves": ["Earthquake", "Rock Slide", "Hidden Power Bug", "Quick Attack"],
+        "weight": 0.65
+      },
+      {
+        "name": "Mixed",
+        "ability": "Levitate",
+        "item": "Leftovers",
+        "nature": "Naughty",
+        "evs": { "hp": 0, "atk": 252, "def": 0, "spa": 80, "spd": 0, "spe": 176 },
+        "moves": ["Earthquake", "Rock Slide", "Fire Blast", "Toxic"],
+        "weight": 0.35
+      }
+    ]
+  },
+  {
+    "species": "Milotic",
+    "sets": [
+      {
+        "name": "Bulky Water",
+        "ability": "Marvel Scale",
+        "item": "Leftovers",
+        "nature": "Bold",
+        "evs": { "hp": 252, "atk": 0, "def": 252, "spa": 4, "spd": 0, "spe": 0 },
+        "moves": ["Surf", "Ice Beam", "Recover", "Toxic"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Skarmory",
+    "sets": [
+      {
+        "name": "Spikes Wall",
+        "ability": "Keen Eye",
+        "item": "Leftovers",
+        "nature": "Impish",
+        "evs": { "hp": 252, "atk": 0, "def": 240, "spa": 0, "spd": 0, "spe": 16 },
+        "moves": ["Spikes", "Whirlwind", "Drill Peck", "Toxic"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Blissey",
+    "sets": [
+      {
+        "name": "Cleric",
+        "ability": "Natural Cure",
+        "item": "Leftovers",
+        "nature": "Bold",
+        "evs": { "hp": 252, "atk": 0, "def": 252, "spa": 4, "spd": 0, "spe": 0 },
+        "moves": ["Soft-Boiled", "Aromatherapy", "Seismic Toss", "Ice Beam"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Tyranitar",
+    "sets": [
+      {
+        "name": "Dragon Dance",
+        "ability": "Sand Stream",
+        "item": "Leftovers",
+        "nature": "Adamant",
+        "evs": { "hp": 72, "atk": 252, "def": 0, "spa": 0, "spd": 0, "spe": 184 },
+        "moves": ["Dragon Dance", "Rock Slide", "Earthquake", "Taunt"],
+        "weight": 0.65
+      },
+      {
+        "name": "TyraniBoah",
+        "ability": "Sand Stream",
+        "item": "Leftovers",
+        "nature": "Quiet",
+        "evs": { "hp": 252, "atk": 0, "def": 0, "spa": 196, "spd": 0, "spe": 60 },
+        "moves": ["Substitute", "Focus Punch", "Crunch", "Thunderbolt"],
+        "weight": 0.35
+      }
+    ]
+  },
+  {
+    "species": "Gengar",
+    "sets": [
+      {
+        "name": "Standard Attacker",
+        "ability": "Levitate",
+        "item": "Leftovers",
+        "nature": "Timid",
+        "evs": { "hp": 4, "atk": 0, "def": 0, "spa": 252, "spd": 0, "spe": 252 },
+        "moves": ["Thunderbolt", "Ice Punch", "Fire Punch", "Explosion"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Magneton",
+    "sets": [
+      {
+        "name": "Steel Trapper",
+        "ability": "Magnet Pull",
+        "item": "Leftovers",
+        "nature": "Modest",
+        "evs": { "hp": 4, "atk": 0, "def": 0, "spa": 252, "spd": 0, "spe": 252 },
+        "moves": ["Thunderbolt", "Hidden Power Grass", "Thunder Wave", "Toxic"],
+        "weight": 1.0
+      }
+    ]
+  },
+  {
+    "species": "Snorlax",
+    "sets": [
+      {
+        "name": "CurseLax",
+        "ability": "Thick Fat",
+        "item": "Leftovers",
+        "nature": "Careful",
+        "evs": { "hp": 144, "atk": 36, "def": 140, "spa": 0, "spd": 188, "spe": 0 },
+        "moves": ["Curse", "Body Slam", "Earthquake", "Rest"],
+        "weight": 1.0
+      }
+    ]
+  }
+]
