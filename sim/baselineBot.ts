@@ -4,6 +4,12 @@ import type { BattleObservation, BotAction } from "../src/types.js";
 const gen3 = Generations.get(3);
 
 export class BaselineEmeraldBot {
+  private rng: () => number;
+
+  constructor(rng: () => number = Math.random) {
+    this.rng = rng;
+  }
+
   public decideAction(obs: BattleObservation): BotAction {
     if (obs.forceSwitch) {
       for (let i = 0; i < obs.botSide.party.length; i++) {
@@ -41,7 +47,7 @@ export class BaselineEmeraldBot {
       const m = new Move(gen3, slot.name);
       const bp = m.bp || 0;
       const stab = botActive.types.includes(m.type) ? 1.5 : 1.0;
-      const score = bp * stab + Math.random() * 45;
+      const score = bp * stab + this.rng() * 45;
       if (score > bestScore) {
         bestScore = score;
         bestIndex = i as 0 | 1 | 2 | 3;

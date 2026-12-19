@@ -464,6 +464,7 @@ describe("Phase 3: Lead Selector & 4-Tier Expectimax Agent", () => {
     const benchNormal = makeMon({
       species: "Linoone",
       level: 22,
+      hpPercent: 25,
       types: ["Normal"],
       isActive: false,
       moves: [{ name: "Headbutt", pp: 15, maxPp: 15, disabled: false }],

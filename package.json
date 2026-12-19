@@ -9,7 +9,10 @@
     "parse:symbols": "tsx scripts/parse_symbols.ts",
     "server": "tsx src/server.ts",
     "test": "vitest run",
-    "arena": "tsx sim/selfPlayArena.ts"
+    "arena": "tsx sim/selfPlayArena.ts",
+    "gen:data": "tsx sim/generateDataset.ts",
+    "train:value": "python3 scripts/train_value_net.py",
+    "ab:test": "tsx sim/abTest.ts"
   },
   "dependencies": {
     "@pkmn/sim": "^0.1.0",
