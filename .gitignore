@@ -5,3 +5,4 @@ dist/
 *.sav
 *.ss*
 data/hybrid_dataset.jsonl
+release/

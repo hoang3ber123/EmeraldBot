@@ -196,7 +196,7 @@ export function startBattleServer(
 const isDirectRun =
   typeof process !== "undefined" &&
   Array.isArray(process.argv) &&
-  process.argv[1]?.endsWith("server.ts");
+  (process.argv[1]?.endsWith("server.ts") || process.argv[1]?.endsWith("server.js"));
 
 if (isDirectRun) {
   startBattleServer().catch((err) => {

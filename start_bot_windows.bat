@@ -6,17 +6,31 @@ echo    Pokemon Emerald Battle Bot (v2.1)
 echo ==========================================
 echo.
 
-where node >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Node.js is not installed on this PC.
-    echo Please download and install Node.js (LTS) from:
+set "NODE_BIN="
+if exist "runtime\node.exe" (
+    set "NODE_BIN=runtime\node.exe"
+) else (
+    where node >nul 2>nul
+    if not errorlevel 1 (
+        set "NODE_BIN=node"
+    )
+)
+
+if "%NODE_BIN%"=="" (
+    echo [ERROR] Node.js not found ^(runtime\node.exe or system node^).
+    echo Please download and install Node.js ^(LTS^) from:
     echo   https://nodejs.org/
     echo.
     pause
     exit /b 1
 )
 
-if not exist "node_modules" (
+set "USE_PORTABLE_DIST=0"
+if exist "dist\server.js" if exist "node_modules" (
+    set "USE_PORTABLE_DIST=1"
+)
+
+if "%USE_PORTABLE_DIST%"=="0" if not exist "node_modules" (
     echo [Setup] First run: installing dependencies ^(npm install^)...
     call npm install
     if errorlevel 1 (
@@ -71,7 +85,11 @@ echo To stop the bot: press Ctrl+C or close this window.
 echo ------------------------------------------
 echo.
 
-call npm run server
+if "%USE_PORTABLE_DIST%"=="1" (
+    "%NODE_BIN%" dist\server.js
+) else (
+    call npm run server
+)
 if errorlevel 1 (
     echo.
     echo [ERROR] Server exited unexpectedly.

@@ -8,8 +8,15 @@ echo "   Pokemon Emerald Battle Bot (v2.1)"
 echo "=========================================="
 echo ""
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "[LOI] Chua cai dat Node.js tren may nay."
+NODE_BIN=""
+if [ -x "./runtime/node" ]; then
+  NODE_BIN="./runtime/node"
+elif command -v node >/dev/null 2>&1; then
+  NODE_BIN="$(command -v node)"
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  echo "[LOI] Khong tim thay Node.js (runtime/node hoac node he thong)."
   echo "Vui long tai va cai dat Node.js (ban LTS) tai:"
   echo "  https://nodejs.org/"
   echo ""
@@ -17,7 +24,10 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ ! -d "node_modules" ]; then
+USE_PORTABLE_DIST=0
+if [ -f "dist/server.js" ] && [ -d "node_modules" ]; then
+  USE_PORTABLE_DIST=1
+elif [ ! -d "node_modules" ]; then
   echo "[Setup] Lan dau chay: dang cai dat thu vien (npm install)..."
   npm install || {
     echo ""
@@ -65,7 +75,12 @@ echo "De dung bot: nhan Ctrl+C hoac dong cua so nay."
 echo "------------------------------------------"
 echo ""
 
-npm run server
+if [ "$USE_PORTABLE_DIST" -eq 1 ]; then
+  "$NODE_BIN" dist/server.js
+else
+  npm run server
+fi
+
 status=$?
 if [ "$status" -ne 0 ]; then
   echo ""
