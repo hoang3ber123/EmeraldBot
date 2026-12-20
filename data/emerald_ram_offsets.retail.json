@@ -1,0 +1,27 @@
+{
+  "rom": "BPEE (Pokemon Emerald US - Retail)",
+  "profile": "retail",
+  "configured": true,
+  "note": "Parsed from official pret/pokeemerald symbols branch (matching US-BPEE).",
+  "offsets": {
+    "gEnemyParty": "0x02024744",
+    "gPlayerParty": "0x020244EC",
+    "gSaveBlock2Ptr": "0x03005D90",
+    "gBattleMons": "0x02024084",
+    "gBattleWeather": "0x020243CC",
+    "gSideTimers": "0x02024294",
+    "gBattleTypeFlags": "0x02022FEC",
+    "gBattleOutcome": "0x0202433A",
+    "gChosenActionByBattler": "0x0202421C",
+    "gBattleResources": "0x020244A8",
+    "gBattleStruct": "0x0202449C",
+    "AI_THINKING_STRUCT": null,
+    "gBattleMainFunc": "0x03005D04",
+    "gBattleCommunication": "0x02024332",
+    "gBattlerPartyIndexes": "0x0202406E",
+    "gChosenMoveByBattler": "0x02024274",
+    "gBattleResults": "0x03005D10",
+    "gSpeciesInfo": "0x083203CC",
+    "HandleTurnActionSelectionState": "0x0803BE74"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "rom": "BPEE (Pokemon Emerald US - Modern)",
+  "configured": true,
+  "note": "Parsed from data/pokeemerald.sym.",
+  "offsets": {
+    "gEnemyParty": "0x020372F0",
+    "gPlayerParty": "0x02037098",
+    "gSaveBlock2Ptr": "0x030071FC",
+    "gBattleMons": "0x02001438",
+    "gBattleWeather": "0x02001784",
+    "gSideTimers": "0x02001648",
+    "gBattleTypeFlags": "0x0200039C",
+    "gBattleOutcome": "0x020016F0",
+    "gChosenActionByBattler": "0x020015D0",
+    "gBattleResources": "0x02001864",
+    "gBattleStruct": "0x02001858",
+    "AI_THINKING_STRUCT": null,
+    "gBattleMainFunc": "0x0300441C",
+    "gBattleCommunication": "0x020016E8",
+    "gBattlerPartyIndexes": "0x02001420",
+    "gChosenMoveByBattler": "0x02001628",
+    "gBattleResults": "0x03004420",
+    "gSpeciesInfo": "0x0878D0D8",
+    "HandleTurnActionSelectionState": "0x0806ED70"
+  },
+  "profile": "modern"
+}

@@ -132,6 +132,8 @@ async function main() {
   // Copy only required runtime data files (omit huge training/sym files)
   const runtimeDataFiles = [
     "emerald_ram_offsets.json",
+    "emerald_ram_offsets.retail.json",
+    "emerald_ram_offsets.modern.json",
     "gen3_meta_priors.json",
     "emerald_ids.json",
     "emerald_trainers.json",
