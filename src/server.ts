@@ -13,9 +13,12 @@ import { selectOptimalLead } from "./leadSelector.js";
 import { filterObservation } from "./observationFilter.js";
 import type { BattleObservation, BotAction, BotMode, PokemonState } from "./types.js";
 
+export type RomProfile = "retail" | "modern";
+
 export type TcpRequest =
   | {
       type: "GET_CONFIG";
+      profile?: RomProfile;
     }
   | {
       type: "SELECT_LEAD";
@@ -33,6 +36,7 @@ export type TcpResponse =
   | {
       type: "CONFIG";
       mode: BotMode;
+      profile: RomProfile;
       offsets: Record<string, unknown>;
     }
   | {
@@ -47,10 +51,10 @@ export type TcpResponse =
       error: string;
     };
 
-function loadRamOffsetsJson(): Record<string, unknown> {
+function loadOffsetsFile(fileName: string): Record<string, unknown> | null {
   const candidates = [
-    path.resolve(process.cwd(), "data/emerald_ram_offsets.json"),
-    path.resolve(import.meta.dirname ?? process.cwd(), "../data/emerald_ram_offsets.json"),
+    path.resolve(process.cwd(), "data", fileName),
+    path.resolve(import.meta.dirname ?? process.cwd(), "../data", fileName),
   ];
   for (const p of candidates) {
     try {
@@ -61,7 +65,22 @@ function loadRamOffsetsJson(): Record<string, unknown> {
       // try next candidate
     }
   }
-  return { configured: false };
+  return null;
+}
+
+function loadRamOffsetsProfile(profile: RomProfile): {
+  profile: RomProfile;
+  offsets: Record<string, unknown>;
+} {
+  if (profile === "modern") {
+    const modern = loadOffsetsFile("emerald_ram_offsets.modern.json");
+    if (modern) return { profile: "modern", offsets: modern };
+  }
+  const retail =
+    loadOffsetsFile("emerald_ram_offsets.retail.json") ??
+    loadOffsetsFile("emerald_ram_offsets.json");
+  if (retail) return { profile: "retail", offsets: retail };
+  return { profile: "retail", offsets: { configured: false } };
 }
 
 export function startBattleServer(
@@ -98,8 +117,21 @@ export function startBattleServer(
                 : BOT_MODE;
 
           if (req.type === "GET_CONFIG") {
-            const offsets = loadRamOffsetsJson();
-            response = { type: "CONFIG", mode: activeBotMode, offsets };
+            const requestedProfile: RomProfile = req.profile === "modern" ? "modern" : "retail";
+            const loaded = loadRamOffsetsProfile(requestedProfile);
+            const rawMap = loaded.offsets.offsets as Record<string, unknown> | undefined;
+            const symCount = rawMap
+              ? Object.values(rawMap).filter((v) => typeof v === "string" && /^0x[0-9a-fA-F]+$/.test(v)).length
+              : 0;
+            console.log(
+              `[Server] GET_CONFIG -> mode=${activeBotMode}, profile=${loaded.profile} (${symCount} symbols)`
+            );
+            response = {
+              type: "CONFIG",
+              mode: activeBotMode,
+              profile: loaded.profile,
+              offsets: loaded.offsets,
+            };
           } else if (req.type === "SELECT_LEAD") {
             agent = new MasterBattleAgent();
             lastTurnSeen = 0;

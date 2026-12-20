@@ -61,6 +61,8 @@ Các lệnh build, kiểm thử & đóng gói:
 ## 3. Lưu ý & Giới hạn hiện tại
 
 - **Không kèm ROM hay file save:** Dự án không phân phối ROM `.gba` hay file save `.sav`; bạn cần tự chuẩn bị ROM Pokémon Emerald (US - BPEE) hợp lệ.
+- **ROM hỗ trợ (`retail` & `modern`):** Bot mặc định dùng bộ địa chỉ **Pokémon Emerald (US - BPEE) bản gốc sạch (retail)** và tự nhận diện sang profile `modern` nếu bạn dùng `pokeemerald_modern.gba`. Các bản ROM hack, bản JP (`BPEJ`), EU (`BPE...` khác vùng) hoặc bản Việt hóa thay đổi cấu trúc/địa chỉ sẽ có thể bị lệch RAM.
+  - *Cách tự kiểm tra nhanh ROM sạch US-BPEE:* trong mGBA vào `Tools -> Game info...` (hoặc kiểm tra Game Code ở offset `0xAC` phải là `BPEE`; bản Emerald US 1.0 sạch có CRC32 `1F1C08FB`, SHA-1 `F3AE088181BF583E55DAF962A92BB46F4F1D07B7`).
 - **Chỉ hỗ trợ trận đơn 1v1:** Hiện tại cầu nối mGBA và bộ não Expectimax chỉ hỗ trợ trận đấu đơn (1v1), chưa hỗ trợ trận đôi 2v2 (ví dụ Tate & Liza).
 - **Không tách lẻ `lua/emerald_bridge.lua`:** Luôn giữ nguyên `emerald_bridge.lua` bên trong thư mục `lua/` đi kèm thư mục `data/` của dự án (hoặc giữ server đang chạy để script tự đồng bộ qua `GET_CONFIG`).
-- **Cấu hình địa chỉ RAM (`data/emerald_ram_offsets.json`):** File offset hiện tại được trích xuất từ `pokeemerald_modern.elf`. Nếu bạn dùng một bản ROM Emerald US khác bị lệch địa chỉ RAM, hãy đặt file `.sym` của bản ROM tương ứng vào `data/pokeemerald.sym` và chạy `npm run parse:symbols` để sinh lại `data/emerald_ram_offsets.json`.
+- **Tự tạo lại offset cho ROM khác:** Nếu dùng một bản build `pokeemerald` khác bị lệch địa chỉ RAM, hãy đặt file `.sym` tương ứng vào `data/pokeemerald.sym` và chạy `npm run parse:symbols` để sinh lại `data/emerald_ram_offsets.json`.

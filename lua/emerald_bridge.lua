@@ -4,7 +4,38 @@
 local HOST = "127.0.0.1"
 local PORT = 8765
 local BOT_MODE = "OPEN" -- "OPEN" or "BLIND"
+local ROM_PROFILE = "retail" -- auto-detected: "retail" or "modern"
 local lastSourceInfo = "unavailable"
+
+local function hasBulbasaurStatsAt(speciesInfoAddr)
+  if not emu or not emu.read8 then return false end
+  local base = speciesInfoAddr + 28 -- gSpeciesInfo[1] (Bulbasaur)
+  local ok, b0, b1, b2, b3, b4, b5 = pcall(function()
+    return emu:read8(base), emu:read8(base + 1), emu:read8(base + 2),
+           emu:read8(base + 3), emu:read8(base + 4), emu:read8(base + 5)
+  end)
+  if not ok then return false end
+  return b0 == 45 and b1 == 49 and b2 == 49 and b3 == 45 and b4 == 65 and b5 == 65
+end
+
+local function detectRomProfile()
+  if not emu or not emu.read32 then return "retail" end
+  local okCode, gameCode = pcall(function() return emu:read32(0x080000AC) end)
+  local isBpee = okCode and gameCode == 0x45455042 -- "BPEE" little-endian
+
+  if hasBulbasaurStatsAt(0x083203CC) then
+    return "retail"
+  elseif hasBulbasaurStatsAt(0x0878D0D8) then
+    return "modern"
+  end
+
+  if not isBpee then
+    console:log(string.format("[EmeraldBot] WARNING: ROM gameCode=0x%X is not BPEE; falling back to retail profile.", okCode and gameCode or 0))
+  else
+    console:log("[EmeraldBot] WARNING: Unknown BPEE ROM variant (neither retail nor modern gSpeciesInfo match); falling back to retail profile.")
+  end
+  return "retail"
+end
 
 local function getScriptDir()
   if type(debug) ~= "table" or type(debug.getinfo) ~= "function" then
@@ -26,19 +57,31 @@ local function getScriptDir()
   return dir
 end
 
-local function getOffsetsCandidates()
+local function getOffsetsCandidates(profile)
   local candidates = {}
+  local suffix = (profile == "modern") and "emerald_ram_offsets.modern.json" or "emerald_ram_offsets.retail.json"
   if type(_G.EMERALD_BOT_ROOT) == "string" and _G.EMERALD_BOT_ROOT ~= "" then
     local root = _G.EMERALD_BOT_ROOT:gsub("\\", "/"):gsub("/+$", "")
-    table.insert(candidates, root .. "/data/emerald_ram_offsets.json")
+    table.insert(candidates, root .. "/data/" .. suffix)
+    if profile == "retail" then
+      table.insert(candidates, root .. "/data/emerald_ram_offsets.json")
+    end
   end
   local dir = getScriptDir()
   if dir and dir ~= "" then
-    table.insert(candidates, dir .. "/../data/emerald_ram_offsets.json")
-    table.insert(candidates, dir .. "/data/emerald_ram_offsets.json")
+    table.insert(candidates, dir .. "/../data/" .. suffix)
+    table.insert(candidates, dir .. "/data/" .. suffix)
+    if profile == "retail" then
+      table.insert(candidates, dir .. "/../data/emerald_ram_offsets.json")
+      table.insert(candidates, dir .. "/data/emerald_ram_offsets.json")
+    end
   end
-  table.insert(candidates, "data/emerald_ram_offsets.json")
-  table.insert(candidates, "../data/emerald_ram_offsets.json")
+  table.insert(candidates, "data/" .. suffix)
+  table.insert(candidates, "../data/" .. suffix)
+  if profile == "retail" then
+    table.insert(candidates, "data/emerald_ram_offsets.json")
+    table.insert(candidates, "../data/emerald_ram_offsets.json")
+  end
   return candidates
 end
 
@@ -184,13 +227,14 @@ local function applyOffsetsFromJson(content, sourceLabel)
   if #missing > 0 then
     console:log("[EmeraldBot] WARNING: Missing offsets (re-run npm run parse:symbols): " .. table.concat(missing, ", "))
   else
-    console:log(string.format("[EmeraldBot] Offsets loaded (%d symbols) from %s. Mode=%s", loaded, sourceLabel, BOT_MODE))
+    console:log(string.format("[EmeraldBot] Offsets loaded (%d symbols, profile=%s) from %s. Mode=%s", loaded, ROM_PROFILE, sourceLabel, BOT_MODE))
   end
   return true
 end
 
 local function loadOffsets()
-  local candidates = getOffsetsCandidates()
+  ROM_PROFILE = detectRomProfile()
+  local candidates = getOffsetsCandidates(ROM_PROFILE)
   local loadedPath = nil
   local content = nil
 
@@ -675,6 +719,10 @@ local function handleServerResponse(resp)
       if serverMode == "OPEN" or serverMode == "BLIND" then
         BOT_MODE = serverMode
       end
+      local serverProfile = resp:match('"profile"%s*:%s*"([a-z]+)"')
+      if serverProfile == "retail" or serverProfile == "modern" then
+        ROM_PROFILE = serverProfile
+      end
       applyOffsetsFromJson(resp, "server")
       configSyncedFromServer = true
     else
@@ -932,7 +980,7 @@ local function onFrame()
   if (not RAM.configured or not configSyncedFromServer) and not pendingRequestType then
     if frameCount - lastConfigAttemptFrame >= 120 then
       lastConfigAttemptFrame = frameCount
-      if sendJsonAsync('{"type":"GET_CONFIG"}') then
+      if sendJsonAsync(string.format('{"type":"GET_CONFIG","profile":"%s"}', ROM_PROFILE)) then
         pendingRequestType = "GET_CONFIG"
         pendingFrames = 0
       end
