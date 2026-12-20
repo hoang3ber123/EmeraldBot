@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit",
+    "build:dist": "tsc -p tsconfig.build.json",
     "parse:trainers": "tsx scripts/parse_trainers.ts",
     "parse:symbols": "tsx scripts/parse_symbols.ts",
     "server": "tsx src/server.ts",
