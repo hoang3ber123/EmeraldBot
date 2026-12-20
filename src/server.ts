@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { BOT_MODE } from "./config.js";
 import {
@@ -13,6 +15,9 @@ import type { BattleObservation, BotAction, BotMode, PokemonState } from "./type
 
 export type TcpRequest =
   | {
+      type: "GET_CONFIG";
+    }
+  | {
       type: "SELECT_LEAD";
       mode?: BotMode;
       botParty: PokemonState[];
@@ -26,6 +31,11 @@ export type TcpRequest =
 
 export type TcpResponse =
   | {
+      type: "CONFIG";
+      mode: BotMode;
+      offsets: Record<string, unknown>;
+    }
+  | {
       ok: true;
       leadIndex?: number;
       action?: BotAction;
@@ -36,6 +46,23 @@ export type TcpResponse =
       ok: false;
       error: string;
     };
+
+function loadRamOffsetsJson(): Record<string, unknown> {
+  const candidates = [
+    path.resolve(process.cwd(), "data/emerald_ram_offsets.json"),
+    path.resolve(import.meta.dirname ?? process.cwd(), "../data/emerald_ram_offsets.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        return JSON.parse(fs.readFileSync(p, "utf-8")) as Record<string, unknown>;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return { configured: false };
+}
 
 export function startBattleServer(
   port = 8765,
@@ -63,8 +90,17 @@ export function startBattleServer(
 
         try {
           const req = JSON.parse(line) as TcpRequest;
+          const activeBotMode: BotMode =
+            process.env.BOT_MODE === "BLIND"
+              ? "BLIND"
+              : process.env.BOT_MODE === "OPEN"
+                ? "OPEN"
+                : BOT_MODE;
 
-          if (req.type === "SELECT_LEAD") {
+          if (req.type === "GET_CONFIG") {
+            const offsets = loadRamOffsetsJson();
+            response = { type: "CONFIG", mode: activeBotMode, offsets };
+          } else if (req.type === "SELECT_LEAD") {
             agent = new MasterBattleAgent();
             lastTurnSeen = 0;
             const mode: BotMode = req.mode ?? BOT_MODE;

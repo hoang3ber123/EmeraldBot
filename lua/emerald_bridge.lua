@@ -4,7 +4,43 @@
 local HOST = "127.0.0.1"
 local PORT = 8765
 local BOT_MODE = "OPEN" -- "OPEN" or "BLIND"
-local OFFSETS_PATH = "/Users/hoangtran/Desktop/GameBot/data/emerald_ram_offsets.json"
+local lastSourceInfo = "unavailable"
+
+local function getScriptDir()
+  if type(debug) ~= "table" or type(debug.getinfo) ~= "function" then
+    lastSourceInfo = "debug.getinfo unavailable"
+    return nil
+  end
+  local ok, info = pcall(debug.getinfo, 1, "S")
+  if not ok or not info or not info.source then
+    lastSourceInfo = "debug.getinfo returned nil"
+    return nil
+  end
+  local src = tostring(info.source)
+  lastSourceInfo = src
+  if src:sub(1, 1) == "@" then
+    src = src:sub(2)
+  end
+  src = src:gsub("\\", "/")
+  local dir = src:match("^(.*)/[^/]+$")
+  return dir
+end
+
+local function getOffsetsCandidates()
+  local candidates = {}
+  if type(_G.EMERALD_BOT_ROOT) == "string" and _G.EMERALD_BOT_ROOT ~= "" then
+    local root = _G.EMERALD_BOT_ROOT:gsub("\\", "/"):gsub("/+$", "")
+    table.insert(candidates, root .. "/data/emerald_ram_offsets.json")
+  end
+  local dir = getScriptDir()
+  if dir and dir ~= "" then
+    table.insert(candidates, dir .. "/../data/emerald_ram_offsets.json")
+    table.insert(candidates, dir .. "/data/emerald_ram_offsets.json")
+  end
+  table.insert(candidates, "data/emerald_ram_offsets.json")
+  table.insert(candidates, "../data/emerald_ram_offsets.json")
+  return candidates
+end
 
 local RAM = {
   configured = false,
@@ -92,22 +128,16 @@ local turnCounter = 0
 local frameCount = 0
 local pendingRequestType = nil
 local pendingFrames = 0
+local configSyncedFromServer = false
+local lastConfigAttemptFrame = -120
 
-local function loadOffsets()
-  local f = io.open(OFFSETS_PATH, "r")
-  if not f then
-    console:log("[EmeraldBot] ERROR: " .. OFFSETS_PATH .. " not found. Running in safe fallback mode.")
-    return
-  end
-  local content = f:read("*a")
-  f:close()
-
+local function applyOffsetsFromJson(content, sourceLabel)
   if content:match('"configured"%s*:%s*true') then
     RAM.configured = true
   else
     RAM.configured = false
     console:log("[EmeraldBot] RAM offsets not configured (configured=false). Vanilla AI active.")
-    return
+    return false
   end
 
   local OFFSET_KEYS = {
@@ -154,8 +184,38 @@ local function loadOffsets()
   if #missing > 0 then
     console:log("[EmeraldBot] WARNING: Missing offsets (re-run npm run parse:symbols): " .. table.concat(missing, ", "))
   else
-    console:log(string.format("[EmeraldBot] Offsets loaded (%d symbols). Mode=%s", loaded, BOT_MODE))
+    console:log(string.format("[EmeraldBot] Offsets loaded (%d symbols) from %s. Mode=%s", loaded, sourceLabel, BOT_MODE))
   end
+  return true
+end
+
+local function loadOffsets()
+  local candidates = getOffsetsCandidates()
+  local loadedPath = nil
+  local content = nil
+
+  for _, candidate in ipairs(candidates) do
+    local f = io.open(candidate, "r")
+    if f then
+      content = f:read("*a")
+      f:close()
+      loadedPath = candidate
+      break
+    end
+  end
+
+  if not loadedPath or not content then
+    console:log(
+      "[EmeraldBot] Local emerald_ram_offsets.json not found (info.source="
+        .. tostring(lastSourceInfo)
+        .. "; tried: "
+        .. table.concat(candidates, ", ")
+        .. "). Will attempt GET_CONFIG from server 127.0.0.1:" .. tostring(PORT) .. "."
+    )
+    return
+  end
+
+  applyOffsetsFromJson(content, loadedPath)
 end
 
 local function closeSocket()
@@ -609,6 +669,22 @@ local function swapEnemyPartySlot0(targetIdx)
 end
 
 local function handleServerResponse(resp)
+  if pendingRequestType == "GET_CONFIG" then
+    if resp:match('"type"%s*:%s*"CONFIG"') then
+      local serverMode = resp:match('"mode"%s*:%s*"(%u+)"')
+      if serverMode == "OPEN" or serverMode == "BLIND" then
+        BOT_MODE = serverMode
+      end
+      applyOffsetsFromJson(resp, "server")
+      configSyncedFromServer = true
+    else
+      console:log("[EmeraldBot] Unexpected response for GET_CONFIG: " .. tostring(resp))
+    end
+    pendingRequestType = nil
+    pendingFrames = 0
+    return
+  end
+
   local okResp = resp:match('"ok"%s*:%s*true')
   if not okResp then
     local errMsg = resp:match('"error"%s*:%s*"([^"]+)"') or resp
@@ -837,6 +913,32 @@ local function onFrame()
     local o = RAM.gBattleOutcome and emu:read8(RAM.gBattleOutcome) or -1
     console:log(string.format("[EmeraldBot] Heartbeat: configured=%s, flags=0x%X, outcome=%d", tostring(RAM.configured), f, o))
   end
+
+  -- Handle pending GET_CONFIG response non-blockingly before battle checks
+  if pendingRequestType == "GET_CONFIG" then
+    pendingFrames = pendingFrames + 1
+    local resp = pollJsonResponse()
+    if resp then
+      handleServerResponse(resp)
+    elseif pendingFrames > 30 then
+      pendingRequestType = nil
+      pendingFrames = 0
+      closeSocket()
+    end
+    if not RAM.configured then return end
+  end
+
+  -- If offsets not loaded locally, or mode not yet synced with server, poll GET_CONFIG every ~120 frames
+  if (not RAM.configured or not configSyncedFromServer) and not pendingRequestType then
+    if frameCount - lastConfigAttemptFrame >= 120 then
+      lastConfigAttemptFrame = frameCount
+      if sendJsonAsync('{"type":"GET_CONFIG"}') then
+        pendingRequestType = "GET_CONFIG"
+        pendingFrames = 0
+      end
+    end
+  end
+
   if not RAM.configured then return end
 
   local inBattle = isInTrainerBattle()
