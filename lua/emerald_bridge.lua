@@ -109,7 +109,9 @@ local RAM = {
 }
 
 -- Verified pokeemerald constants & struct offsets
+local BATTLE_TYPE_DOUBLE = 0x0001
 local BATTLE_TYPE_TRAINER = 0x0008
+local BATTLE_TYPE_TWO_OPPONENTS = 0x8000
 local BATTLE_STYLE_SET = 1
 local PARTY_SIZE = 6
 local PARTY_MON_SIZE = 100
@@ -162,6 +164,7 @@ local SUBSTRUCT_ORDERS = {
 local sock = nil
 local recvBuffer = ""
 local inTrainerBattlePrev = false
+local unsupportedBattleLogged = false
 local leadSelectedForBattle = false
 local leadIntroGuardActive = false
 local actionRequestedForTurn = false
@@ -367,7 +370,21 @@ local function isInTrainerBattle()
   if not RAM.gBattleTypeFlags or not RAM.gBattleOutcome then return false end
   local flags = emu:read32(RAM.gBattleTypeFlags)
   local outcome = emu:read8(RAM.gBattleOutcome)
-  return (flags & BATTLE_TYPE_TRAINER) ~= 0 and outcome == 0
+  if (flags & BATTLE_TYPE_TRAINER) == 0 or outcome ~= 0 then
+    unsupportedBattleLogged = false
+    return false
+  end
+  if (flags & (BATTLE_TYPE_DOUBLE | BATTLE_TYPE_TWO_OPPONENTS)) ~= 0 then
+    if not unsupportedBattleLogged then
+      unsupportedBattleLogged = true
+      console:log(string.format(
+        "[EmeraldBot] Unsupported Double / Two-Opponents battle (flags=0x%X); skipping bot and using vanilla AI.",
+        flags
+      ))
+    end
+    return false
+  end
+  return true
 end
 
 local function isInTurnActionSelection()
@@ -426,50 +443,77 @@ local function readSpeciesAbility(speciesId, abilityNum)
   return ab0
 end
 
+local function calcSecureChecksum(words)
+  local sum = 0
+  for i = 0, 11 do
+    local w = words[i]
+    sum = (sum + (w & 0xFFFF) + ((w >> 16) & 0xFFFF)) & 0xFFFF
+  end
+  return sum
+end
+
 -- Decrypt struct Pokemon (100 bytes) at addr
-local function decryptPartyMon(addr, slotIdx)
+local function decryptPartyMon(addr, slotIdx, sideLabel)
+  local side = sideLabel or "?"
   local personality = emu:read32(addr + 0x00)
   local otId = emu:read32(addr + 0x04)
   local level = emu:read8(addr + 0x54)
   local hp = emu:read16(addr + 0x56)
   local maxHp = emu:read16(addr + 0x58)
-  if maxHp == 0 or level == 0 then
-    if personality ~= 0 and slotIdx ~= nil then
-      local key = (personality ~ otId) & 0xFFFFFFFF
-      local order = SUBSTRUCT_ORDERS[personality % 24]
-      local s0 = order[1] * 3
-      local g0 = (emu:read32(addr + 0x20 + (s0 * 4)) ~ key) & 0xFFFFFFFF
-      local csum = emu:read16(addr + 0x1C)
-      local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
-      console:log(string.format(
-        "[EmeraldBot][DIAG NIL_MON] slot=%d pers=0x%08X otId=0x%08X csum=0x%04X g0=0x%08X flags=0x%X lv=%d hp=%d maxHp=%d reason=zero_level_or_maxHp",
-        slotIdx, personality, otId, csum, g0, flags, level, hp, maxHp
-      ))
-    end
-    return nil
-  end
-
-  local key = (personality ~ otId) & 0xFFFFFFFF
-
-  local words = {}
-  for i = 0, 11 do
-    words[i] = (emu:read32(addr + 0x20 + (i * 4)) ~ key) & 0xFFFFFFFF
-  end
-
+  local csum = emu:read16(addr + 0x1C)
   local order = SUBSTRUCT_ORDERS[personality % 24]
   local s0 = order[1] * 3
   local s1 = order[2] * 3
   local s2 = order[3] * 3
   local s3 = order[4] * 3
 
+  if maxHp == 0 or level == 0 then
+    if personality ~= 0 and slotIdx ~= nil then
+      local key = (personality ~ otId) & 0xFFFFFFFF
+      local g0 = (emu:read32(addr + 0x20 + (s0 * 4)) ~ key) & 0xFFFFFFFF
+      local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
+      console:log(string.format(
+        "[EmeraldBot][DIAG NIL_MON] side=%s slot=%d pers=0x%08X otId=0x%08X csum=0x%04X g0=0x%08X flags=0x%X lv=%d hp=%d maxHp=%d reason=zero_level_or_maxHp",
+        side, slotIdx, personality, otId, csum, g0, flags, level, hp, maxHp
+      ))
+    end
+    return nil
+  end
+
+  local key = (personality ~ otId) & 0xFFFFFFFF
+  local rawWords = {}
+  local xorWords = {}
+  for i = 0, 11 do
+    local raw = emu:read32(addr + 0x20 + (i * 4))
+    rawWords[i] = raw
+    xorWords[i] = (raw ~ key) & 0xFFFFFFFF
+  end
+
+  local xorSum = calcSecureChecksum(xorWords)
+  local words = xorWords
+  if xorSum ~= csum then
+    local plainSum = calcSecureChecksum(rawWords)
+    if plainSum == csum then
+      words = rawWords
+    else
+      if personality ~= 0 and slotIdx ~= nil then
+        local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
+        console:log(string.format(
+          "[EmeraldBot][DIAG NIL_MON] side=%s slot=%d pers=0x%08X otId=0x%08X csum=0x%04X xorSum=0x%04X plainSum=0x%04X g0=0x%08X flags=0x%X lv=%d hp=%d maxHp=%d reason=checksum_mismatch",
+          side, slotIdx, personality, otId, csum, xorSum, plainSum, xorWords[s0], flags, level, hp, maxHp
+        ))
+      end
+      return nil
+    end
+  end
+
   local speciesId = words[s0] & 0xFFFF
   if speciesId == 0 or speciesId > 411 then
     if personality ~= 0 and slotIdx ~= nil then
-      local csum = emu:read16(addr + 0x1C)
       local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
       console:log(string.format(
-        "[EmeraldBot][DIAG NIL_MON] slot=%d pers=0x%08X otId=0x%08X csum=0x%04X g0=0x%08X flags=0x%X speciesId=%d lv=%d hp=%d maxHp=%d reason=invalid_species",
-        slotIdx, personality, otId, csum, words[s0], flags, speciesId, level, hp, maxHp
+        "[EmeraldBot][DIAG NIL_MON] side=%s slot=%d pers=0x%08X otId=0x%08X csum=0x%04X g0=0x%08X flags=0x%X speciesId=%d lv=%d hp=%d maxHp=%d reason=invalid_species",
+        side, slotIdx, personality, otId, csum, words[s0], flags, speciesId, level, hp, maxHp
       ))
     end
     return nil
@@ -636,7 +680,7 @@ local function readBattleMonJson(battlerIdx, isActive, hidePrivate, partyBaseAdd
   if partyBaseAddr and RAM.gBattlerPartyIndexes then
     local pIdx = readBattlerPartyIndex(battlerIdx)
     if pIdx < PARTY_SIZE then
-      local pMon = decryptPartyMon(partyBaseAddr + (pIdx * PARTY_MON_SIZE), pIdx)
+      local pMon = decryptPartyMon(partyBaseAddr + (pIdx * PARTY_MON_SIZE), pIdx, (battlerIdx == 1) and "E" or "P")
       if pMon then evs = pMon.evs end
     end
   end
@@ -669,7 +713,7 @@ local function readBattleMonJson(battlerIdx, isActive, hidePrivate, partyBaseAdd
   return monDataToJson(m, isActive, hidePrivate), m
 end
 
-local function readPartyJson(baseAddr, activeIdx, hidePrivate)
+local function readPartyJson(baseAddr, activeIdx, hidePrivate, sideLabel)
   if not baseAddr then return "[]", 0, {} end
   local parts = {}
   local ramSlots = {}
@@ -677,7 +721,7 @@ local function readPartyJson(baseAddr, activeIdx, hidePrivate)
   local jsonIdx = 0
   for i = 0, PARTY_SIZE - 1 do
     local addr = baseAddr + (i * PARTY_MON_SIZE)
-    local m = decryptPartyMon(addr, i)
+    local m = decryptPartyMon(addr, i, sideLabel)
     if m then
       local isAct = (i == activeIdx)
       if (not isAct) and m.hp > 0 then
@@ -700,7 +744,7 @@ local function logEnemyState(tag)
   local bHp = b1 ~= 0 and emu:read16(b1 + 0x28) or 0
   local parts = {}
   for i = 0, PARTY_SIZE - 1 do
-    local m = decryptPartyMon(RAM.gEnemyParty + (i * PARTY_MON_SIZE), i)
+    local m = decryptPartyMon(RAM.gEnemyParty + (i * PARTY_MON_SIZE), i, "E")
     if m then
       table.insert(parts, string.format("%d:Species:%d(Lv%d,HP%d)", i, m.speciesId, m.level, m.hp))
     end
@@ -721,7 +765,7 @@ local function logForcedSwitchDiag(phaseTag, oldAiSlot, newAiSlot)
   local parts = {}
   for i = 0, PARTY_SIZE - 1 do
     local addr = RAM.gEnemyParty + (i * PARTY_MON_SIZE)
-    local m = decryptPartyMon(addr, i)
+    local m = decryptPartyMon(addr, i, "E")
     if m then
       table.insert(parts, string.format("%d:Sp%d(HP %d/%d)", i, m.speciesId, m.hp, m.maxHp))
     else
@@ -747,7 +791,7 @@ local function syncBattleMonFromPartySlot0(reasonTag)
   local curSpecies = emu:read16(b1 + 0x00)
   if curSpecies == 0 then return false end
 
-  local newMon = decryptPartyMon(addr0, 0)
+  local newMon = decryptPartyMon(addr0, 0, "E")
   if not newMon then return false end
 
   local curLevel = emu:read8(b1 + 0x2A)
@@ -865,7 +909,7 @@ local function handleServerResponse(resp, rttMs)
         local jsonIdx = tonumber(resp:match('"partyIndex"%s*:%s*(%d+)'))
         local species = resp:match('"species"%s*:%s*"([^"]+)"') or "?"
         local realSlot = (jsonIdx ~= nil and pendingBotRamSlots) and pendingBotRamSlots[jsonIdx] or nil
-        local targetMon = (realSlot ~= nil and RAM.gEnemyParty) and decryptPartyMon(RAM.gEnemyParty + (realSlot * PARTY_MON_SIZE), realSlot) or nil
+        local targetMon = (realSlot ~= nil and RAM.gEnemyParty) and decryptPartyMon(RAM.gEnemyParty + (realSlot * PARTY_MON_SIZE), realSlot, "E") or nil
         if realSlot ~= nil and realSlot >= 0 and realSlot < PARTY_SIZE and targetMon and targetMon.hp > 0 then
           local oldAiSlot = emu:read8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1)
           emu:write8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1, realSlot)
@@ -904,7 +948,7 @@ local function handleServerResponse(resp, rttMs)
         local species = resp:match('"species"%s*:%s*"([^"]+)"') or "?"
         local activeSlot = readBattlerPartyIndex(1)
         local realSlot = (jsonIdx ~= nil and pendingBotRamSlots) and pendingBotRamSlots[jsonIdx] or nil
-        local targetMon = (realSlot ~= nil and RAM.gEnemyParty) and decryptPartyMon(RAM.gEnemyParty + (realSlot * PARTY_MON_SIZE), realSlot) or nil
+        local targetMon = (realSlot ~= nil and RAM.gEnemyParty) and decryptPartyMon(RAM.gEnemyParty + (realSlot * PARTY_MON_SIZE), realSlot, "E") or nil
         if realSlot ~= nil and realSlot >= 0 and realSlot < PARTY_SIZE and realSlot ~= activeSlot and targetMon and targetMon.hp > 0 then
           emu:write8(RAM.gChosenActionByBattler + 1, B_ACTION_SWITCH)
           emu:write8(battleStructPtr + BS_OFF_BATTLER_PARTY_INDEXES + 1, activeSlot)
@@ -936,14 +980,14 @@ local function handleServerResponse(resp, rttMs)
 end
 
 local function handleSelectLead()
-  local botPartyJson, _, ramSlots = readPartyJson(RAM.gEnemyParty, 0, false)
+  local botPartyJson, _, ramSlots = readPartyJson(RAM.gEnemyParty, 0, false, "E")
   if botPartyJson == "[]" then return false end
 
   local playerLeadJson = "null"
   if BOT_MODE == "OPEN" then
     playerLeadJson = readBattleMonJson(0, true, false, RAM.gPlayerParty)
     if playerLeadJson == "null" and RAM.gPlayerParty then
-      local pm = decryptPartyMon(RAM.gPlayerParty, 0)
+      local pm = decryptPartyMon(RAM.gPlayerParty, 0, "P")
       if pm then playerLeadJson = monDataToJson(pm, true, false) end
     end
   end
@@ -993,9 +1037,9 @@ local function buildObservationJson(forceSwitch)
   local playerActiveJson, playerMon = readBattleMonJson(0, true, BOT_MODE == "BLIND", playerPartyArg)
   if botActiveJson == "null" or playerActiveJson == "null" then return nil end
 
-  local botPartyJson, aliveBench, botRamSlots = readPartyJson(RAM.gEnemyParty, botActiveIdx, false)
+  local botPartyJson, aliveBench, botRamSlots = readPartyJson(RAM.gEnemyParty, botActiveIdx, false, "E")
   local playerPartyJson = (BOT_MODE == "OPEN")
-    and readPartyJson(RAM.gPlayerParty, playerActiveIdx, false)
+    and readPartyJson(RAM.gPlayerParty, playerActiveIdx, false, "P")
     or ("[" .. playerActiveJson .. "]")
 
   local botSpikes, botReflect, botLight = readSideTimers(1)
