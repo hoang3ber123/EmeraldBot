@@ -171,6 +171,7 @@ local turnCounter = 0
 local frameCount = 0
 local pendingRequestType = nil
 local pendingFrames = 0
+local pendingBotRamSlots = nil
 local configSyncedFromServer = false
 local lastConfigAttemptFrame = -120
 
@@ -428,20 +429,26 @@ end
 -- Decrypt struct Pokemon (100 bytes) at addr
 local function decryptPartyMon(addr, slotIdx)
   local personality = emu:read32(addr + 0x00)
+  local otId = emu:read32(addr + 0x04)
   local level = emu:read8(addr + 0x54)
   local hp = emu:read16(addr + 0x56)
   local maxHp = emu:read16(addr + 0x58)
   if maxHp == 0 or level == 0 then
     if personality ~= 0 and slotIdx ~= nil then
+      local key = (personality ~ otId) & 0xFFFFFFFF
+      local order = SUBSTRUCT_ORDERS[personality % 24]
+      local s0 = order[1] * 3
+      local g0 = (emu:read32(addr + 0x20 + (s0 * 4)) ~ key) & 0xFFFFFFFF
+      local csum = emu:read16(addr + 0x1C)
+      local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
       console:log(string.format(
-        "[EmeraldBot][DIAG NIL_MON] slot=%d pers=0x%08X lv=%d hp=%d maxHp=%d reason=zero_level_or_maxHp",
-        slotIdx, personality, level, hp, maxHp
+        "[EmeraldBot][DIAG NIL_MON] slot=%d pers=0x%08X otId=0x%08X csum=0x%04X g0=0x%08X flags=0x%X lv=%d hp=%d maxHp=%d reason=zero_level_or_maxHp",
+        slotIdx, personality, otId, csum, g0, flags, level, hp, maxHp
       ))
     end
     return nil
   end
 
-  local otId = emu:read32(addr + 0x04)
   local key = (personality ~ otId) & 0xFFFFFFFF
 
   local words = {}
@@ -458,9 +465,11 @@ local function decryptPartyMon(addr, slotIdx)
   local speciesId = words[s0] & 0xFFFF
   if speciesId == 0 or speciesId > 411 then
     if personality ~= 0 and slotIdx ~= nil then
+      local csum = emu:read16(addr + 0x1C)
+      local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
       console:log(string.format(
-        "[EmeraldBot][DIAG NIL_MON] slot=%d pers=0x%08X speciesId=%d lv=%d hp=%d maxHp=%d reason=invalid_species",
-        slotIdx, personality, speciesId, level, hp, maxHp
+        "[EmeraldBot][DIAG NIL_MON] slot=%d pers=0x%08X otId=0x%08X csum=0x%04X g0=0x%08X flags=0x%X speciesId=%d lv=%d hp=%d maxHp=%d reason=invalid_species",
+        slotIdx, personality, otId, csum, words[s0], flags, speciesId, level, hp, maxHp
       ))
     end
     return nil
@@ -661,9 +670,11 @@ local function readBattleMonJson(battlerIdx, isActive, hidePrivate, partyBaseAdd
 end
 
 local function readPartyJson(baseAddr, activeIdx, hidePrivate)
-  if not baseAddr then return "[]", 0 end
+  if not baseAddr then return "[]", 0, {} end
   local parts = {}
+  local ramSlots = {}
   local aliveBench = 0
+  local jsonIdx = 0
   for i = 0, PARTY_SIZE - 1 do
     local addr = baseAddr + (i * PARTY_MON_SIZE)
     local m = decryptPartyMon(addr, i)
@@ -672,10 +683,12 @@ local function readPartyJson(baseAddr, activeIdx, hidePrivate)
       if (not isAct) and m.hp > 0 then
         aliveBench = aliveBench + 1
       end
+      ramSlots[jsonIdx] = i
+      jsonIdx = jsonIdx + 1
       table.insert(parts, monDataToJson(m, isAct, hidePrivate and (not isAct)))
     end
   end
-  return "[" .. table.concat(parts, ",") .. "]", aliveBench
+  return "[" .. table.concat(parts, ",") .. "]", aliveBench, ramSlots
 end
 
 local function logEnemyState(tag)
@@ -825,11 +838,16 @@ local function handleServerResponse(resp, rttMs)
 
   if pendingRequestType == "SELECT_LEAD" then
     local leadIdx = tonumber(resp:match('"leadIndex"%s*:%s*(%d+)'))
-    if leadIdx then
-      console:log("[EmeraldBot] Server SELECT_LEAD -> slot " .. leadIdx)
-      swapEnemyPartySlot0(leadIdx)
-      leadIntroGuardActive = true
-      logEnemyState("AFTER_SELECT_LEAD")
+    if leadIdx ~= nil then
+      local realSlot = (pendingBotRamSlots and pendingBotRamSlots[leadIdx] ~= nil) and pendingBotRamSlots[leadIdx] or nil
+      if realSlot == nil or realSlot < 0 or realSlot >= PARTY_SIZE then
+        console:log(string.format("[EmeraldBot][DIAG] INVALID_RAM_SLOT on SELECT_LEAD: jsonIdx=%s ramSlot=%s", tostring(leadIdx), tostring(realSlot)))
+      else
+        console:log(string.format("[EmeraldBot] Server SELECT_LEAD -> jsonIdx=%d ramSlot=%d in %.2fms", leadIdx, realSlot, rttMs or 0))
+        swapEnemyPartySlot0(realSlot)
+        leadIntroGuardActive = true
+        logEnemyState("AFTER_SELECT_LEAD")
+      end
     end
   elseif pendingRequestType == "DECIDE_ACTION" or pendingRequestType == "FORCED_SWITCH" then
     local actionType = resp:match('"type"%s*:%s*"(%u+)"')
@@ -838,22 +856,30 @@ local function handleServerResponse(resp, rttMs)
       console:log("[EmeraldBot] WARNING: gBattleStruct ptr is 0; skipping RAM write.")
       pendingRequestType = nil
       pendingFrames = 0
+      pendingBotRamSlots = nil
       return
     end
 
     if pendingRequestType == "FORCED_SWITCH" then
       if actionType == "SWITCH" then
-        local partyIdx = tonumber(resp:match('"partyIndex"%s*:%s*(%d+)'))
+        local jsonIdx = tonumber(resp:match('"partyIndex"%s*:%s*(%d+)'))
         local species = resp:match('"species"%s*:%s*"([^"]+)"') or "?"
-        if partyIdx and partyIdx >= 0 and partyIdx < PARTY_SIZE then
+        local realSlot = (jsonIdx ~= nil and pendingBotRamSlots) and pendingBotRamSlots[jsonIdx] or nil
+        local targetMon = (realSlot ~= nil and RAM.gEnemyParty) and decryptPartyMon(RAM.gEnemyParty + (realSlot * PARTY_MON_SIZE), realSlot) or nil
+        if realSlot ~= nil and realSlot >= 0 and realSlot < PARTY_SIZE and targetMon and targetMon.hp > 0 then
           local oldAiSlot = emu:read8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1)
-          emu:write8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1, partyIdx)
+          emu:write8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1, realSlot)
           local newAiSlot = emu:read8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1)
           console:log(string.format(
-            "[EmeraldBot] Applied FORCED_SWITCH -> slot %d (%s) in %.2fms",
-            partyIdx, species, rttMs or 0
+            "[EmeraldBot] Applied FORCED_SWITCH -> jsonIdx=%d ramSlot=%d (%s) in %.2fms",
+            jsonIdx, realSlot, species, rttMs or 0
           ))
           logForcedSwitchDiag("POST", oldAiSlot, newAiSlot)
+        else
+          console:log(string.format(
+            "[EmeraldBot][DIAG] INVALID_RAM_SLOT on FORCED_SWITCH: jsonIdx=%s ramSlot=%s",
+            tostring(jsonIdx), tostring(realSlot)
+          ))
         end
       end
     elseif isInTurnActionSelection() then
@@ -874,20 +900,25 @@ local function handleServerResponse(resp, rttMs)
           turnCounter, moveIdx, moveName, moveId, targetSelf and 1 or 0, rttMs or 0, pendingFrames
         ))
       elseif actionType == "SWITCH" then
-        local partyIdx = tonumber(resp:match('"partyIndex"%s*:%s*(%d+)'))
+        local jsonIdx = tonumber(resp:match('"partyIndex"%s*:%s*(%d+)'))
         local species = resp:match('"species"%s*:%s*"([^"]+)"') or "?"
         local activeSlot = readBattlerPartyIndex(1)
-        if partyIdx and partyIdx >= 0 and partyIdx < PARTY_SIZE and partyIdx ~= activeSlot then
+        local realSlot = (jsonIdx ~= nil and pendingBotRamSlots) and pendingBotRamSlots[jsonIdx] or nil
+        local targetMon = (realSlot ~= nil and RAM.gEnemyParty) and decryptPartyMon(RAM.gEnemyParty + (realSlot * PARTY_MON_SIZE), realSlot) or nil
+        if realSlot ~= nil and realSlot >= 0 and realSlot < PARTY_SIZE and realSlot ~= activeSlot and targetMon and targetMon.hp > 0 then
           emu:write8(RAM.gChosenActionByBattler + 1, B_ACTION_SWITCH)
           emu:write8(battleStructPtr + BS_OFF_BATTLER_PARTY_INDEXES + 1, activeSlot)
-          emu:write8(battleStructPtr + BS_OFF_MON_TO_SWITCH_INTO_ID + 1, partyIdx)
-          emu:write8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1, partyIdx)
+          emu:write8(battleStructPtr + BS_OFF_MON_TO_SWITCH_INTO_ID + 1, realSlot)
+          emu:write8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1, realSlot)
           console:log(string.format(
-            "[EmeraldBot] Turn %d Applied SWITCH -> slot %d (%s, from slot %d) in %.2fms (%df)",
-            turnCounter, partyIdx, species, activeSlot, rttMs or 0, pendingFrames
+            "[EmeraldBot] Turn %d Applied SWITCH -> jsonIdx=%d ramSlot=%d (%s, from slot %d) in %.2fms (%df)",
+            turnCounter, jsonIdx, realSlot, species, activeSlot, rttMs or 0, pendingFrames
           ))
         else
-          console:log("[EmeraldBot] Ignored invalid SWITCH to active slot " .. tostring(partyIdx))
+          console:log(string.format(
+            "[EmeraldBot][DIAG] INVALID_RAM_SLOT on SWITCH: jsonIdx=%s ramSlot=%s activeSlot=%d",
+            tostring(jsonIdx), tostring(realSlot), activeSlot
+          ))
         end
       end
     else
@@ -901,17 +932,18 @@ local function handleServerResponse(resp, rttMs)
 
   pendingRequestType = nil
   pendingFrames = 0
+  pendingBotRamSlots = nil
 end
 
 local function handleSelectLead()
-  local botPartyJson = readPartyJson(RAM.gEnemyParty, 0, false)
+  local botPartyJson, _, ramSlots = readPartyJson(RAM.gEnemyParty, 0, false)
   if botPartyJson == "[]" then return false end
 
   local playerLeadJson = "null"
   if BOT_MODE == "OPEN" then
     playerLeadJson = readBattleMonJson(0, true, false, RAM.gPlayerParty)
     if playerLeadJson == "null" and RAM.gPlayerParty then
-      local pm = decryptPartyMon(RAM.gPlayerParty)
+      local pm = decryptPartyMon(RAM.gPlayerParty, 0)
       if pm then playerLeadJson = monDataToJson(pm, true, false) end
     end
   end
@@ -921,10 +953,32 @@ local function handleSelectLead()
     BOT_MODE, botPartyJson, playerLeadJson
   )
   console:log("[EmeraldBot] Sending SELECT_LEAD...")
+  pendingBotRamSlots = ramSlots
   if sendJsonAsync(req) then
     pendingRequestType = "SELECT_LEAD"
     pendingFrames = 0
+    local syncResp, rttMs = waitForJsonResponse(80)
+    if syncResp then
+      handleServerResponse(syncResp, rttMs)
+      return true
+    end
+    -- Stale socket from previous battle may have dropped after send; reconnect once and retry
+    console:log("[EmeraldBot] SELECT_LEAD no immediate reply; reconnecting and retrying once...")
+    closeSocket()
+    if sendJsonAsync(req) then
+      pendingRequestType = "SELECT_LEAD"
+      pendingFrames = 0
+      syncResp, rttMs = waitForJsonResponse(80)
+      if syncResp then
+        handleServerResponse(syncResp, rttMs)
+      end
+    else
+      pendingRequestType = nil
+      pendingBotRamSlots = nil
+      console:log("[EmeraldBot] Server offline on SELECT_LEAD retry; using vanilla lead.")
+    end
   else
+    pendingBotRamSlots = nil
     console:log("[EmeraldBot] Server offline on SELECT_LEAD; using vanilla lead.")
   end
   return true
@@ -939,7 +993,7 @@ local function buildObservationJson(forceSwitch)
   local playerActiveJson, playerMon = readBattleMonJson(0, true, BOT_MODE == "BLIND", playerPartyArg)
   if botActiveJson == "null" or playerActiveJson == "null" then return nil end
 
-  local botPartyJson, aliveBench = readPartyJson(RAM.gEnemyParty, botActiveIdx, false)
+  local botPartyJson, aliveBench, botRamSlots = readPartyJson(RAM.gEnemyParty, botActiveIdx, false)
   local playerPartyJson = (BOT_MODE == "OPEN")
     and readPartyJson(RAM.gPlayerParty, playerActiveIdx, false)
     or ("[" .. playerActiveJson .. "]")
@@ -954,7 +1008,7 @@ local function buildObservationJson(forceSwitch)
     botActiveJson, botPartyJson, botSpikes, botReflect, botLight,
     playerActiveJson, playerPartyJson, plSpikes, plReflect, plLight
   )
-  return obsJson, botMon, playerMon, aliveBench
+  return obsJson, botMon, playerMon, aliveBench, botRamSlots
 end
 
 local function handleTurnOrForcedSwitch()
@@ -973,9 +1027,10 @@ local function handleTurnOrForcedSwitch()
         local battleStructPtr = emu:read32(RAM.gBattleStruct)
         local aiSwitchSlot = (battleStructPtr ~= 0) and emu:read8(battleStructPtr + BS_OFF_AI_MON_TO_SWITCH_INTO_ID + 1) or PARTY_SIZE
         if aiSwitchSlot == PARTY_SIZE then
-          local obsJson, _, _, aliveBench = buildObservationJson(true)
+          local obsJson, _, _, aliveBench, botRamSlots = buildObservationJson(true)
           if obsJson and aliveBench > 0 then
             forcedSwitchSentForFaint = true
+            pendingBotRamSlots = botRamSlots
             logEnemyState("FORCED_SWITCH")
             logForcedSwitchDiag("PRE", aiSwitchSlot, aiSwitchSlot)
             local req = string.format('{"type":"DECIDE_ACTION","observation":%s,"deterministic":true}', obsJson)
@@ -988,6 +1043,7 @@ local function handleTurnOrForcedSwitch()
                 handleServerResponse(syncResp, rttMs)
               end
             else
+              pendingBotRamSlots = nil
               console:log("[EmeraldBot] Server offline on FORCED_SWITCH; vanilla AI fallback.")
             end
           end
@@ -1030,13 +1086,14 @@ local function handleTurnOrForcedSwitch()
     end
     logEnemyState("TURN_1")
   end
-  local obsJson, botMon, playerMon = buildObservationJson(false)
+  local obsJson, botMon, playerMon, _, botRamSlots = buildObservationJson(false)
   if not obsJson then
     turnCounter = turnCounter - 1
     return
   end
 
   actionRequestedForTurn = true
+  pendingBotRamSlots = botRamSlots
   local req = string.format('{"type":"DECIDE_ACTION","observation":%s}', obsJson)
   console:log(string.format(
     "[EmeraldBot] Turn %d Sending DECIDE_ACTION (Bot=Species:%d %d%% vs Player=Species:%d %d%%)...",
@@ -1050,6 +1107,7 @@ local function handleTurnOrForcedSwitch()
       handleServerResponse(syncResp, rttMs)
     end
   else
+    pendingBotRamSlots = nil
     console:log("[EmeraldBot] Server offline on DECIDE_ACTION; vanilla AI fallback.")
   end
 end
@@ -1103,6 +1161,7 @@ local function onFrame()
     battleActiveMonSeenAlive = false
     pendingRequestType = nil
     pendingFrames = 0
+    pendingBotRamSlots = nil
     turnCounter = 0
     return
   end
@@ -1116,7 +1175,8 @@ local function onFrame()
       configSyncedFromServer = false
       loadOffsets()
     end
-    console:log(string.format("[EmeraldBot] Trainer battle detected! (profile=%s, mode=%s)", ROM_PROFILE, BOT_MODE))
+    local flags = RAM.gBattleTypeFlags and emu:read32(RAM.gBattleTypeFlags) or 0
+    console:log(string.format("[EmeraldBot] Trainer battle detected! (profile=%s, mode=%s, flags=0x%X)", ROM_PROFILE, BOT_MODE, flags))
     ensureConnected()
   end
 
